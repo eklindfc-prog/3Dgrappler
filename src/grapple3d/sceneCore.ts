@@ -48,11 +48,34 @@ function makeFallbackTexture(r: number, g: number, b: number, isSrgb: boolean): 
   return tex;
 }
 
+let faceDiagnosticsLogged = false;
+
+async function logFaceTextureStatus(url: string, tex: THREE.Texture, usedFallback: boolean): Promise<void> {
+  const resolvedUrl = new URL(url, window.location.href).href;
+  let statusText = 'unknown';
+  try {
+    let res = await fetch(resolvedUrl, { method: 'HEAD' });
+    if (!res.ok && res.status === 405) {
+      res = await fetch(resolvedUrl, { method: 'GET' });
+    }
+    statusText = `${res.status} ${res.statusText || ''}`.trim();
+  } catch (err) {
+    statusText = `fetch error: ${err instanceof Error ? err.message : String(err)}`;
+  }
+  const img = tex.image as { width?: number; height?: number } | undefined;
+  const dims = img?.width && img?.height ? `${img.width}x${img.height}` : 'unknown';
+  if (usedFallback) {
+    console.warn(`[grapple3d] Face texture fallback active: ${resolvedUrl} (HTTP ${statusText}, size ${dims})`);
+  } else {
+    console.info(`[grapple3d] Face texture loaded: ${resolvedUrl} (HTTP ${statusText}, size ${dims}, flipY=${tex.flipY}, colorSpace=${tex.colorSpace})`);
+  }
+}
+
 async function loadTextureSafe(
   loader: THREE.TextureLoader,
   url: string,
   opts: { srgb?: boolean; repeat?: number; maxAniso?: number; fallbackRgb: [number, number, number] }
-): Promise<THREE.Texture> {
+): Promise<{ tex: THREE.Texture; usedFallback: boolean }> {
   try {
     const tex = await loader.loadAsync(url);
     tex.flipY = false;
@@ -64,37 +87,60 @@ async function loadTextureSafe(
     }
     if (opts.maxAniso) tex.anisotropy = Math.min(8, opts.maxAniso);
     tex.needsUpdate = true;
-    return tex;
+    return { tex, usedFallback: false };
   } catch (err) {
     console.warn(`[grapple3d] Missing texture ${url}, using fallback:`, err);
-    return makeFallbackTexture(opts.fallbackRgb[0], opts.fallbackRgb[1], opts.fallbackRgb[2], !!opts.srgb);
+    return {
+      tex: makeFallbackTexture(opts.fallbackRgb[0], opts.fallbackRgb[1], opts.fallbackRgb[2], !!opts.srgb),
+      usedFallback: true,
+    };
   }
 }
 
 async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTexturePack> {
   const loader = new THREE.TextureLoader();
   const tDir = `${base}/textures`;
+  const faceP0Url = `${tDir}/face_p0_albedo.webp`;
+  const faceP1Url = `${tDir}/face_p1_albedo.webp`;
   const [
-    lycraNormal,
-    ripstopNormal,
-    skinNormal,
-    tatamiDark,
-    tatamiLight,
-    faceP0Albedo,
-    faceP0Rough,
-    faceP1Albedo,
-    faceP1Rough,
+    lycraNormalRes,
+    ripstopNormalRes,
+    skinNormalRes,
+    tatamiDarkRes,
+    tatamiLightRes,
+    faceP0AlbedoRes,
+    faceP0RoughRes,
+    faceP1AlbedoRes,
+    faceP1RoughRes,
   ] = await Promise.all([
     loadTextureSafe(loader, `${tDir}/lycra_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
     loadTextureSafe(loader, `${tDir}/ripstop_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
     loadTextureSafe(loader, `${tDir}/skin_normal.png`, { repeat: 3, maxAniso, fallbackRgb: [128, 128, 255] }),
     loadTextureSafe(loader, `${tDir}/tatami_dark.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [31, 37, 47] }),
     loadTextureSafe(loader, `${tDir}/tatami_light.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [207, 214, 224] }),
-    loadTextureSafe(loader, `${tDir}/face_p0_albedo.webp`, { srgb: true, maxAniso, fallbackRgb: [200, 146, 114] }),
+    loadTextureSafe(loader, faceP0Url, { srgb: true, maxAniso, fallbackRgb: [200, 146, 114] }),
     loadTextureSafe(loader, `${tDir}/face_p0_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
-    loadTextureSafe(loader, `${tDir}/face_p1_albedo.webp`, { srgb: true, maxAniso, fallbackRgb: [181, 127, 97] }),
+    loadTextureSafe(loader, faceP1Url, { srgb: true, maxAniso, fallbackRgb: [181, 127, 97] }),
     loadTextureSafe(loader, `${tDir}/face_p1_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
   ]);
+
+  if (!faceDiagnosticsLogged && typeof window !== 'undefined') {
+    faceDiagnosticsLogged = true;
+    void Promise.all([
+      logFaceTextureStatus(faceP0Url, faceP0AlbedoRes.tex, faceP0AlbedoRes.usedFallback),
+      logFaceTextureStatus(faceP1Url, faceP1AlbedoRes.tex, faceP1AlbedoRes.usedFallback),
+    ]);
+  }
+
+  const lycraNormal = lycraNormalRes.tex;
+  const ripstopNormal = ripstopNormalRes.tex;
+  const skinNormal = skinNormalRes.tex;
+  const tatamiDark = tatamiDarkRes.tex;
+  const tatamiLight = tatamiLightRes.tex;
+  const faceP0Albedo = faceP0AlbedoRes.tex;
+  const faceP0Rough = faceP0RoughRes.tex;
+  const faceP1Albedo = faceP1AlbedoRes.tex;
+  const faceP1Rough = faceP1RoughRes.tex;
 
   const all = [
     lycraNormal,
