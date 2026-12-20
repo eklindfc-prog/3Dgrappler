@@ -1,0 +1,250 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  CameraMode,
+  DEFAULT_GRAPPLE3D_CONFIG,
+  Grapple3DConfig,
+  GrappleClip,
+  GrappleDataset,
+  GrappleStage,
+  LoadedGrapplerAsset,
+  loadGrapplerAsset,
+  parseGrappleMapFile,
+  RenderMetrics,
+} from './grapple3d';
+import { QaContactSheet } from './components/QaContactSheet';
+
+type TabMode = 'viewer' | 'qa';
+const MAX_VISIBLE_OPTIONS = 250;
+
+export const App: React.FC = () => {
+  const [tab, setTab] = useState<TabMode>('viewer');
+  const [asset, setAsset] = useState<LoadedGrapplerAsset | null>(null);
+  const [clips, setClips] = useState<GrappleClip[]>([]);
+  const [selectedId, setSelectedId] = useState<string>('');
+  const [searchText, setSearchText] = useState('');
+  const [frameFloat, setFrameFloat] = useState(0);
+  const [playing, setPlaying] = useState(true);
+  const [speed, setSpeed] = useState(0.5);
+  const [cameraMode, setCameraMode] = useState<CameraMode>('external');
+  const [mirror, setMirror] = useState(false);
+  const [debugAxes, setDebugAxes] = useState(false);
+  const [config, setConfig] = useState<Grapple3DConfig>(DEFAULT_GRAPPLE3D_CONFIG);
+  const [metrics, setMetrics] = useState<RenderMetrics>({ fps: 60, calls: 0, triangles: 0 });
+  const [uploadStatus, setUploadStatus] = useState<string>('');
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    Promise.all([
+      loadGrapplerAsset('./assets'),
+      fetch('./data/testCases.json').then((r) => {
+        if (!r.ok) throw new Error(`Failed to load testCases.json (${r.status})`);
+        return r.json() as Promise<GrappleDataset>;
+      }),
+    ])
+      .then(([loadedAsset, ds]) => {
+        if (!active) return;
+        setAsset(loadedAsset);
+        setClips(ds.cases);
+        setSelectedId(ds.cases[1]?.id ?? ds.cases[0]?.id ?? '');
+      })
+      .catch((err: unknown) => {
+        if (!active) return;
+        setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => { active = false; };
+  }, []);
+
+  const filteredClips = useMemo(() => {
+    const q = searchText.trim().toLowerCase();
+    if (!q) return clips;
+    return clips.filter(
+      (c) =>
+        c.name.toLowerCase().includes(q) ||
+        c.id.toLowerCase().includes(q) ||
+        (c.tags && c.tags.some((t) => t.toLowerCase().includes(q)))
+    );
+  }, [clips, searchText]);
+
+  const visibleClips = useMemo(
+    () => filteredClips.slice(0, MAX_VISIBLE_OPTIONS),
+    [filteredClips]
+  );
+
+  const activeClip = useMemo(
+    () => clips.find((c) => c.id === selectedId) ?? filteredClips[0] ?? clips[0],
+    [clips, filteredClips, selectedId]
+  );
+
+  const maxFrame = Math.max(0, (activeClip?.frames.length ?? 1) - 1);
+
+  useEffect(() => {
+    setFrameFloat(0);
+    setPlaying(maxFrame > 0);
+  }, [activeClip?.id, maxFrame]);
+
+  const handleFrameTick = useCallback((idx: number) => {
+    setFrameFloat(idx);
+  }, []);
+
+  const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const parsed = parseGrappleMapFile(await file.text());
+      if (parsed.length === 0) {
+        setUploadStatus('No valid 276-char GrappleMap frames found in file.');
+        return;
+      }
+      const nPos = parsed.filter((c) => c.type === 'position').length;
+      const nTr = parsed.length - nPos;
+      setClips(parsed);
+      setSelectedId(parsed[0].id);
+      setSearchText('');
+      setUploadStatus(`Loaded ${nPos} positions & ${nTr} transitions from ${file.name}`);
+    } catch (err: unknown) {
+      setUploadStatus(err instanceof Error ? err.message : 'Failed to parse file');
+    }
+  };
+
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
+      <header style={{ height: 48, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 16px', background: '#11161d', borderBottom: '1px solid #242d3a', flexShrink: 0 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <strong style={{ fontSize: 14, letterSpacing: 0.3 }}>Grappling Lab · 3D Module</strong>
+          <span style={{ fontSize: 11, color: '#8695a8' }}>Clean Anatomical GrappleMap Engine (170 KB GLB)</span>
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button style={pillBtn(config.theme === 'dark')} onClick={() => setConfig({ ...config, theme: config.theme === 'dark' ? 'light' : 'dark' })}>
+            Theme: {config.theme.toUpperCase()}
+          </button>
+          <button style={pillBtn(tab === 'viewer')} onClick={() => setTab('viewer')}>Interactive Viewer</button>
+          <button style={pillBtn(tab === 'qa')} onClick={() => setTab('qa')}>QA Contact Sheet</button>
+        </div>
+      </header>
+
+      <main style={{ flex: 1, minHeight: 0, display: 'flex' }}>
+        {error && <div style={{ padding: 24, color: '#ff8a80' }}>Error: {error}</div>}
+        {!error && (!asset || !activeClip) && <div style={{ padding: 24, color: '#9fb0c3' }}>Loading Grappling Lab 3D asset...</div>}
+
+        {!error && asset && activeClip && tab === 'viewer' && (
+          <>
+            <aside style={{ width: 295, background: '#131820', borderRight: '1px solid #242d3a', padding: 14, display: 'flex', flexDirection: 'column', gap: 12, overflowY: 'auto', flexShrink: 0 }}>
+              <div style={sectionLabel}>TECHNIQUE / CLIP ({filteredClips.length})</div>
+              <input type="text" placeholder="Search position, transition or tag..." value={searchText} onChange={(e) => setSearchText(e.target.value)} style={inputStyle} />
+              <select value={activeClip.id} onChange={(e) => setSelectedId(e.target.value)} style={inputStyle}>
+                {visibleClips.map((c) => (
+                  <option key={c.id} value={c.id}>{c.name} ({c.frames.length}f)</option>
+                ))}
+              </select>
+              {filteredClips.length > MAX_VISIBLE_OPTIONS && (
+                <div style={{ fontSize: 11, color: '#8b9bb0' }}>
+                  Showing first {MAX_VISIBLE_OPTIONS} of {filteredClips.length} — type above to filter.
+                </div>
+              )}
+
+              {maxFrame > 0 && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
+                    <span>Frame {frameFloat.toFixed(2)} / {maxFrame}</span>
+                    <span>{speed}x</span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={maxFrame}
+                    step={0.02}
+                    value={Math.min(maxFrame, frameFloat)}
+                    onChange={(e) => {
+                      setPlaying(false);
+                      setFrameFloat(parseFloat(e.target.value));
+                    }}
+                  />
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button style={pillBtn(playing, true)} onClick={() => setPlaying(!playing)}>{playing ? 'Pause' : 'Play'}</button>
+                    {[0.25, 0.5, 1.0].map((s) => (
+                      <button key={s} style={pillBtn(speed === s, true)} onClick={() => setSpeed(s)}>{s}x</button>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10 }}>
+                <div style={sectionLabel}>CAMERA &amp; PARITY</div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                  {(['external', 'blue', 'red'] as CameraMode[]).map((m) => (
+                    <button key={m} style={pillBtn(cameraMode === m, true)} onClick={() => setCameraMode(m)}>{m.toUpperCase()}</button>
+                  ))}
+                </div>
+                <div style={{ display: 'flex', gap: 6, marginTop: 8 }}>
+                  <button style={pillBtn(mirror, true)} onClick={() => setMirror(!mirror)}>Mirror: {mirror ? 'ON' : 'OFF'}</button>
+                  <button style={pillBtn(debugAxes, true)} onClick={() => setDebugAxes(!debugAxes)}>Axes: {debugAxes ? 'ON' : 'OFF'}</button>
+                </div>
+              </div>
+
+              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 8, fontSize: 12 }}>
+                <div style={sectionLabel}>LIVE TUNING</div>
+                <label>
+                  Roughness ({config.roughness.toFixed(2)})
+                  <input type="range" min={0.62} max={0.92} step={0.02} value={config.roughness} onChange={(e) => setConfig({ ...config, roughness: parseFloat(e.target.value) })} style={{ width: '100%' }} />
+                </label>
+                <label>
+                  Rim Light ({config.rimIntensity.toFixed(2)})
+                  <input type="range" min={0.0} max={1.6} step={0.05} value={config.rimIntensity} onChange={(e) => setConfig({ ...config, rimIntensity: parseFloat(e.target.value) })} style={{ width: '100%' }} />
+                </label>
+                <label>
+                  Limb Volume ({config.limbThicknessScale.toFixed(2)}x)
+                  <input type="range" min={0.84} max={1.14} step={0.02} value={config.limbThicknessScale} onChange={(e) => setConfig({ ...config, limbThicknessScale: parseFloat(e.target.value) })} style={{ width: '100%' }} />
+                </label>
+              </div>
+
+              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10 }}>
+                <div style={sectionLabel}>LOAD GRAPPLEMAP.TXT / JSON</div>
+                <input type="file" accept=".txt,.json" onChange={handleUploadFile} style={{ fontSize: 11, color: '#c4d0dd', width: '100%', marginTop: 6 }} />
+                {uploadStatus && <div style={{ fontSize: 11, color: '#9ec5fe', marginTop: 6 }}>{uploadStatus}</div>}
+              </div>
+
+              <div style={{ marginTop: 'auto', fontSize: 11, color: '#7d8c9d', borderTop: '1px solid #242d3a', paddingTop: 8 }}>
+                {metrics.fps} FPS · {metrics.calls} calls · {metrics.triangles.toLocaleString()} tris
+              </div>
+            </aside>
+
+            <div style={{ flex: 1, minWidth: 0, height: '100%' }}>
+              <GrappleStage
+                frames={activeClip.frames}
+                frameIndex={frameFloat}
+                playing={playing}
+                speed={speed}
+                onFrameTick={handleFrameTick}
+                cameraMode={cameraMode}
+                mirror={mirror}
+                debugAxes={debugAxes}
+                config={config}
+                preloadedAsset={asset}
+                onMetrics={setMetrics}
+              />
+            </div>
+          </>
+        )}
+
+        {!error && asset && clips.length > 0 && tab === 'qa' && (
+          <QaContactSheet asset={asset} clips={clips} config={config} />
+        )}
+      </main>
+    </div>
+  );
+};
+
+const sectionLabel: React.CSSProperties = { fontSize: 11, color: '#8b9bb0', letterSpacing: 0.7, fontWeight: 600 };
+const inputStyle: React.CSSProperties = { width: '100%', padding: '7px 9px', borderRadius: 6, border: '1px solid #2c3645', background: '#0e1116', color: '#f3f5f8', fontSize: 12 };
+const pillBtn = (active: boolean, flex = false): React.CSSProperties => ({
+  flex: flex ? 1 : undefined,
+  padding: '6px 10px',
+  borderRadius: 6,
+  border: active ? '1px solid #3b82f6' : '1px solid #2c3645',
+  background: active ? '#1e3a5f' : '#1a212b',
+  color: active ? '#ffffff' : '#c4d0de',
+  fontSize: 11,
+  fontWeight: 600,
+  cursor: 'pointer',
+});
