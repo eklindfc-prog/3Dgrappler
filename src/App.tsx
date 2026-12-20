@@ -7,6 +7,7 @@ import {
   GrappleClip,
   GrappleDataset,
   GrappleStage,
+  KitStyle,
   LoadedGrapplerAsset,
   loadGrapplerAsset,
   parseGrappleMapFile,
@@ -16,6 +17,7 @@ import { QaContactSheet } from './components/QaContactSheet';
 
 type TabMode = 'viewer' | 'qa';
 const MAX_VISIBLE_OPTIONS = 250;
+const KIT_CYCLE: KitStyle[] = ['short', 'long', 'clean'];
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabMode>('viewer');
@@ -93,6 +95,11 @@ export const App: React.FC = () => {
     setPresetNonce((n) => n + 1);
   };
 
+  const cycleKit = () => {
+    const nextIdx = (KIT_CYCLE.indexOf(config.kitStyle) + 1) % KIT_CYCLE.length;
+    setConfig({ ...config, kitStyle: KIT_CYCLE[nextIdx] });
+  };
+
   const handleUploadFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -117,11 +124,11 @@ export const App: React.FC = () => {
     <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
       <header style={{ height: 48, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 16px', background: '#11161d', borderBottom: '1px solid #242d3a', flexShrink: 0 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <strong style={{ fontSize: 14, letterSpacing: 0.3 }}>Grappling Lab · 3D Pro Engine v5</strong>
-          <span style={{ fontSize: 11, color: '#8695a8' }}>Chiseled Athlete · Twin-Rib Anti-Clip · Competition PBR</span>
+          <strong style={{ fontSize: 14, letterSpacing: 0.3 }}>Grappling Lab · 3D Pro Engine v6</strong>
+          <span style={{ fontSize: 11, color: '#8695a8' }}>No-Gi Short-Sleeve · 5-Toe Barefoot · Tatami PBR · Anti-Clip</span>
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
-          <button style={pillBtn(config.kitStyle === 'pro')} onClick={() => setConfig({ ...config, kitStyle: config.kitStyle === 'pro' ? 'clean' : 'pro' })}>
+          <button style={pillBtn(config.kitStyle === 'short')} onClick={cycleKit}>
             Kit: {config.kitStyle.toUpperCase()}
           </button>
           <button style={pillBtn(config.theme === 'dark')} onClick={() => setConfig({ ...config, theme: config.theme === 'dark' ? 'light' : 'dark' })}>
@@ -134,7 +141,7 @@ export const App: React.FC = () => {
 
       <main style={{ flex: 1, minHeight: 0, display: 'flex' }}>
         {error && <div style={{ padding: 24, color: '#ff8a80' }}>Error: {error}</div>}
-        {!error && (!asset || !activeClip) && <div style={{ padding: 24, color: '#9fb0c3' }}>Loading Grappling Lab v5 3D engine...</div>}
+        {!error && (!asset || !activeClip) && <div style={{ padding: 24, color: '#9fb0c3' }}>Loading Grappling Lab v6 3D engine...</div>}
 
         {!error && asset && activeClip && tab === 'viewer' && (
           <>
@@ -207,7 +214,7 @@ export const App: React.FC = () => {
                 <div style={sectionLabel}>LIVE TUNING</div>
                 <label>
                   Roughness ({config.roughness.toFixed(2)})
-                  <input type="range" min={0.58} max={0.90} step={0.02} value={config.roughness} onChange={(e) => setConfig({ ...config, roughness: parseFloat(e.target.value) })} style={{ width: '100%' }} />
+                  <input type="range" min={0.60} max={0.92} step={0.02} value={config.roughness} onChange={(e) => setConfig({ ...config, roughness: parseFloat(e.target.value) })} style={{ width: '100%' }} />
                 </label>
                 <label>
                   Rim Light ({config.rimIntensity.toFixed(2)})

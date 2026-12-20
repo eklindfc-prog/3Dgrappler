@@ -1,14 +1,14 @@
-# Grappling Lab Pro 3D Engine v5 — Specification
+# Grappling Lab Pro 3D No-Gi Engine v6 — Google AI Studio Build Spec
 
-## Architecture (Verified & Locked)
-- **3D Model (`public/assets/grappler_clean.glb`, 255 KB, 12.9k tris, 0 inverted normals):**
-  - Chiseled athletic male head (Loomis proportions, crisp brow/nose/jawline, sculpted ears, 2.4 mm geometric buzzcut lift, zero zombie eye/mouth holes).
-  - Sculpted musculature (pectorals, sternum dip, lats, spinal furrow, deltoids, biceps/triceps, quads, gastrocnemius calves).
-  - Competition fight-shorts silhouette (raised elastic waistband + board-short leg overhang over spats), beveled crewneck collar, sleeve/ankle cuffs, seamless single-loft C-grip hands, anatomical feet.
-- **Shaders & Materials (`src/grapple3d/sceneCore.ts`):**
-  - UV-free procedural 64×64 RGBA micro-texture (lycra knit, ripstop shorts, skin grain, hair grain) + `dFdx`/`dFdy` fabric micro-normals.
-  - Per-pixel athletic buzzcut fade + subtle brow tint, raglan sleeves, chest/bicep competition stripes, side rib panels, waistband piping, outer-leg stripe, `KitStyle: 'pro' | 'clean'`.
+## Locked Architecture (Verified)
+- **3D Model (`public/assets/grappler_clean.glb`, 382 KB, 19.8k tris, 0 inverted normals):**
+  - Short-sleeve no-gi athletic rashguard + loose fight shorts overhang + bare muscular forearms, knees, calves & ankles (switchable live to Long-Sleeve/Spats via `kitStyle: 'short' | 'long' | 'clean'`).
+  - High-res sculpted barefoot feet (`foot_L`/`foot_R`) with 5 distinct toes, medial arch, Achilles taper, medial/lateral malleoli, and darker natural sole.
+  - High-res chiseled athletic head (48×64) with crisp brow, eyelid ridge, nose, jawline, ears, and geometric short-crop hair volume.
+- **Shaders & Studio Floor (`src/grapple3d/sceneCore.ts`):**
+  - Procedural matte vinyl BJJ tatami tile mat (`CanvasTexture`) replacing wireframe grids.
+  - Seamless 100% raglan shoulder seam with subtle flatlock stitch highlight, UV-free lycra/ripstop/skin micro-detail + `dFdx`/`dFdy` fabric micro-normals, refined eyebrows/eye-crease shading, and Blue (clean-shaven) vs. Red (short stubble/beard fade) head contrast.
 - **Real-Time Physics & Pose (`poseSolver.ts`, `collisionSolver.ts`):**
-  - Native right-handed GrappleMap `(X, Y, Z)` decoding, 50/50 waist spinal-twist blend, flat-hand fallback, anti-flip knees.
-  - Twin-ribcage Jacobi PBD collision solver (`0.000 mm` mirror parity, preserves clasped grips & bone lengths, rigidly carries hands & feet).
-- **Drop-In Module (`src/grapple3d/`):** Zero extra deps beyond `react` and `three`. Copy `src/grapple3d/` + `public/assets/` straight into Grappling Lab.
+  - Native right-handed GrappleMap `(X, Y, Z)` decoder, 50/50 waist twist, flat-hand fallback, anti-flip knees.
+  - Twin-ribcage + foot-capsule Jacobi PBD collision solver (`0.000 mm` mirror symmetry).
+- **Drop-In Module (`src/grapple3d/`):** Zero dependencies beyond `react` and `three`.

@@ -1,30 +1,32 @@
 import * as THREE from 'three';
 import { DecodedFrame, JointName, PlayerJoints } from './decoder';
 
-type CoreJoint =
+type ActiveJoint =
   | 'Core' | 'Neck' | 'Head'
   | 'LeftHip' | 'RightHip' | 'LeftShoulder' | 'RightShoulder'
   | 'LeftElbow' | 'RightElbow' | 'LeftWrist' | 'RightWrist'
-  | 'LeftKnee' | 'RightKnee' | 'LeftAnkle' | 'RightAnkle';
+  | 'LeftKnee' | 'RightKnee' | 'LeftAnkle' | 'RightAnkle'
+  | 'LeftToe' | 'RightToe';
 
-const CORE_JOINTS: CoreJoint[] = [
+const ACTIVE_JOINTS: ActiveJoint[] = [
   'Core', 'Neck', 'Head',
   'LeftHip', 'RightHip', 'LeftShoulder', 'RightShoulder',
   'LeftElbow', 'RightElbow', 'LeftWrist', 'RightWrist',
   'LeftKnee', 'RightKnee', 'LeftAnkle', 'RightAnkle',
+  'LeftToe', 'RightToe',
 ];
 
-const BONE_CONSTRAINTS: Array<[CoreJoint, CoreJoint]> = [
+const BONE_CONSTRAINTS: Array<[ActiveJoint, ActiveJoint]> = [
   ['LeftHip', 'RightHip'], ['LeftShoulder', 'RightShoulder'],
   ['LeftHip', 'Core'], ['RightHip', 'Core'], ['Core', 'Neck'], ['Neck', 'Head'],
   ['Neck', 'LeftShoulder'], ['Neck', 'RightShoulder'],
   ['LeftShoulder', 'LeftElbow'], ['LeftElbow', 'LeftWrist'],
   ['RightShoulder', 'RightElbow'], ['RightElbow', 'RightWrist'],
-  ['LeftHip', 'LeftKnee'], ['LeftKnee', 'LeftAnkle'],
-  ['RightHip', 'RightKnee'], ['RightKnee', 'RightAnkle'],
+  ['LeftHip', 'LeftKnee'], ['LeftKnee', 'LeftAnkle'], ['LeftAnkle', 'LeftToe'],
+  ['RightHip', 'RightKnee'], ['RightKnee', 'RightAnkle'], ['RightAnkle', 'RightToe'],
 ];
 
-const INV_MASS: Record<CoreJoint, number> = {
+const INV_MASS: Record<ActiveJoint, number> = {
   Core: 0.25, Neck: 0.35, Head: 0.72,
   LeftHip: 0.30, RightHip: 0.30,
   LeftShoulder: 0.45, RightShoulder: 0.45,
@@ -32,19 +34,19 @@ const INV_MASS: Record<CoreJoint, number> = {
   LeftWrist: 1.0, RightWrist: 1.0,
   LeftKnee: 0.90, RightKnee: 0.90,
   LeftAnkle: 1.0, RightAnkle: 1.0,
+  LeftToe: 1.0, RightToe: 1.0,
 };
 
 interface CapsuleSpec {
   name: string;
-  a: CoreJoint;
-  b: CoreJoint;
+  a: ActiveJoint;
+  b: ActiveJoint;
   radius: number;
   isChest: boolean;
 }
 
-function makeTwinRibCapsules(s: number): CapsuleSpec[] {
+function makeCapsules(s: number): CapsuleSpec[] {
   return [
-    // Twin ribcage + central sternum matches the wide elliptical athletic torso 1:1
     { name: 'chest', a: 'Core', b: 'Neck', radius: 0.105 * s, isChest: true },
     { name: 'rib_L', a: 'Core', b: 'LeftShoulder', radius: 0.092 * s, isChest: true },
     { name: 'rib_R', a: 'Core', b: 'RightShoulder', radius: 0.092 * s, isChest: true },
@@ -54,10 +56,12 @@ function makeTwinRibCapsules(s: number): CapsuleSpec[] {
     { name: 'upper_arm_R', a: 'RightShoulder', b: 'RightElbow', radius: 0.050 * s, isChest: false },
     { name: 'forearm_L', a: 'LeftElbow', b: 'LeftWrist', radius: 0.039 * s, isChest: false },
     { name: 'forearm_R', a: 'RightElbow', b: 'RightWrist', radius: 0.039 * s, isChest: false },
-    { name: 'thigh_L', a: 'LeftHip', b: 'LeftKnee', radius: 0.075 * s, isChest: false },
-    { name: 'thigh_R', a: 'RightHip', b: 'RightKnee', radius: 0.075 * s, isChest: false },
+    { name: 'thigh_L', a: 'LeftHip', b: 'LeftKnee', radius: 0.076 * s, isChest: false },
+    { name: 'thigh_R', a: 'RightHip', b: 'RightKnee', radius: 0.076 * s, isChest: false },
     { name: 'shin_L', a: 'LeftKnee', b: 'LeftAnkle', radius: 0.049 * s, isChest: false },
     { name: 'shin_R', a: 'RightKnee', b: 'RightAnkle', radius: 0.049 * s, isChest: false },
+    { name: 'foot_L', a: 'LeftAnkle', b: 'LeftToe', radius: 0.032, isChest: false },
+    { name: 'foot_R', a: 'RightAnkle', b: 'RightToe', radius: 0.032, isChest: false },
   ];
 }
 
@@ -132,47 +136,39 @@ function computeChestForward(pl: PlayerJoints): THREE.Vector3 {
   return safeUnit(new THREE.Vector3().crossVectors(xs, yc), new THREE.Vector3(0, 0, 1));
 }
 
-/**
- * Twin-ribcage Jacobi Position-Based Dynamics collision solver (100% mirror-symmetric,
- * C1-smooth, preserves clasped grips & exact bone lengths, rigidly carries hands & feet).
- */
 export function resolveFrameCollisions(
   frame: DecodedFrame,
   thicknessScale = 0.92,
   iterations = 9,
   maxDisp = 0.145
 ): DecodedFrame {
-  const p: [PlayerJoints, PlayerJoints] = [
-    {} as PlayerJoints,
-    {} as PlayerJoints,
-  ];
+  const p: [PlayerJoints, PlayerJoints] = [{} as PlayerJoints, {} as PlayerJoints];
   for (let pi = 0; pi < 2; pi++) {
     for (const k of Object.keys(frame[pi]) as JointName[]) {
       p[pi][k] = frame[pi][k].clone();
     }
   }
 
-  const caps = makeTwinRibCapsules(thicknessScale);
+  const caps = makeCapsules(thicknessScale);
   const origLens = [0, 1].map((pi) =>
     BONE_CONSTRAINTS.map(([a, b]) => frame[pi][b].distanceTo(frame[pi][a]))
   );
-
   const gripD = [0, 1].map((pi) => frame[pi].LeftWrist.distanceTo(frame[pi].RightWrist));
   const gripW = gripD.map((d) => 1 - smoothstep(0.14, 0.22, d));
   const zFwd: [THREE.Vector3, THREE.Vector3] = [computeChestForward(p[0]), computeChestForward(p[1])];
   const upFb = new THREE.Vector3(0, 1, 0);
 
   for (let it = 0; it < iterations; it++) {
-    const acc: [Record<CoreJoint, THREE.Vector3>, Record<CoreJoint, THREE.Vector3>] = [
-      {} as Record<CoreJoint, THREE.Vector3>,
-      {} as Record<CoreJoint, THREE.Vector3>,
+    const acc: [Record<ActiveJoint, THREE.Vector3>, Record<ActiveJoint, THREE.Vector3>] = [
+      {} as Record<ActiveJoint, THREE.Vector3>,
+      {} as Record<ActiveJoint, THREE.Vector3>,
     ];
-    const wt: [Record<CoreJoint, number>, Record<CoreJoint, number>] = [
-      {} as Record<CoreJoint, number>,
-      {} as Record<CoreJoint, number>,
+    const wt: [Record<ActiveJoint, number>, Record<ActiveJoint, number>] = [
+      {} as Record<ActiveJoint, number>,
+      {} as Record<ActiveJoint, number>,
     ];
     for (let pi = 0; pi < 2; pi++) {
-      for (const k of CORE_JOINTS) {
+      for (const k of ACTIVE_JOINTS) {
         acc[pi][k] = new THREE.Vector3();
         wt[pi][k] = 0;
       }
@@ -230,7 +226,7 @@ export function resolveFrameCollisions(
     }
 
     for (let pi = 0; pi < 2; pi++) {
-      for (const k of CORE_JOINTS) {
+      for (const k of ACTIVE_JOINTS) {
         if (wt[pi][k] > 1e-6) {
           p[pi][k].addScaledVector(acc[pi][k], 1 / Math.sqrt(1 + wt[pi][k]));
         }
@@ -246,15 +242,15 @@ export function resolveFrameCollisions(
         }
       }
 
-      for (const k of CORE_JOINTS) {
+      for (const k of ACTIVE_JOINTS) {
         const tether = INV_MASS[k] >= 0.8 ? 0.04 : 0.09;
         p[pi][k].lerp(frame[pi][k], tether);
       }
 
       for (let bp = 0; bp < 2; bp++) {
-        const ba = {} as Record<CoreJoint, THREE.Vector3>;
-        const bc = {} as Record<CoreJoint, number>;
-        for (const k of CORE_JOINTS) {
+        const ba = {} as Record<ActiveJoint, THREE.Vector3>;
+        const bc = {} as Record<ActiveJoint, number>;
+        for (const k of ACTIVE_JOINTS) {
           ba[k] = new THREE.Vector3();
           bc[k] = 0;
         }
@@ -274,12 +270,12 @@ export function resolveFrameCollisions(
             bc[b] += 1;
           }
         }
-        for (const k of CORE_JOINTS) {
+        for (const k of ACTIVE_JOINTS) {
           if (bc[k] > 0) p[pi][k].addScaledVector(ba[k], 1 / bc[k]);
         }
       }
 
-      for (const k of CORE_JOINTS) {
+      for (const k of ACTIVE_JOINTS) {
         const delta = p[pi][k].clone().sub(frame[pi][k]);
         const dl = delta.length();
         if (dl > maxDisp) {
@@ -298,7 +294,6 @@ export function resolveFrameCollisions(
       p[pi][`${s}Fingers` as JointName] = frame[pi][`${s}Fingers` as JointName].clone().add(dw);
       const da = p[pi][`${s}Ankle` as JointName].clone().sub(frame[pi][`${s}Ankle` as JointName]);
       p[pi][`${s}Heel` as JointName] = frame[pi][`${s}Heel` as JointName].clone().add(da);
-      p[pi][`${s}Toe` as JointName] = frame[pi][`${s}Toe` as JointName].clone().add(da);
     }
   }
 

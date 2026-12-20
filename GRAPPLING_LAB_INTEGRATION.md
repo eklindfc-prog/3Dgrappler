@@ -1,8 +1,8 @@
 # Integration i Grappling Lab (`eklindfc-prog/New`)
 
 1. Kopiera mappen `src/grapple3d/` in i `src/grapple3d/` i Grappling Lab.
-2. Kopiera `public/assets/grappler_clean.glb` och `public/assets/segment_meta.json` in i `public/assets/` i Grappling Lab (~262 KB totalt).
-3. Använd `<GrappleStage />` i valfri teknikvy:
+2. Kopiera `public/assets/grappler_clean.glb` och `public/assets/segment_meta.json` in i `public/assets/` i Grappling Lab (~390 KB totalt).
+3. Använd `<GrappleStage />` i valfri vy (t.ex. TeknikLabbet / MatStudio):
 
 ```tsx
 import { GrappleStage } from './grapple3d';

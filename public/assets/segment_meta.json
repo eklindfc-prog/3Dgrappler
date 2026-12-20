@@ -1,10 +1,11 @@
 {
-  "source": "Grappling Lab Pro Athlete v5.0 (Chiseled Head + Sculpted Musculature + Fight Shorts + 0 Bad Normals)",
+  "source": "Grappling Lab Pro No-Gi Athlete v6.0 (Short-Sleeve + Bare Arms/Legs + 5-Toe Anatomical Feet + 0 Bad Normals)",
   "coordinateSystem": "glTF / Three.js Right-Handed Y-Up (+X left, +Y up, +Z forward)",
   "materials": [
     "mat_rashguard",
     "mat_shorts",
-    "mat_spats",
+    "mat_arm_lower",
+    "mat_leg_lower",
     "mat_skin",
     "mat_palm",
     "mat_sole"

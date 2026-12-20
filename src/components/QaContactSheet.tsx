@@ -23,11 +23,11 @@ interface QaPanel {
   closeupJoint?: 'Head';
 }
 
-const PANEL_W = 480;
-const PANEL_H = 340;
+const PANEL_W = 600;
+const PANEL_H = 420;
 const COLS = 4;
 const ROWS = 3;
-const HEADER_H = 32;
+const HEADER_H = 34;
 
 export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -68,9 +68,9 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     const getFrames = (id: string) => byId.get(id) ?? byId.get(clips[0]?.id ?? '') ?? [];
 
     const panels: QaPanel[] = [
-      { label: '1. Pro Athlete — Front', mode: 'rest', camOffset: [0, 0.96, 2.45], lookOffset: [0, 0.90, 0] },
-      { label: '2. Head & Collar Close-Up (3/4)', mode: 'rest', camOffset: [0.36, 1.66, 0.56], lookOffset: [0, 1.58, 0.02] },
-      { label: '3. Pro Athlete — Back', mode: 'rest', camOffset: [0, 0.96, -2.45], lookOffset: [0, 0.90, 0] },
+      { label: '1. Pro No-Gi Athlete — Front', mode: 'rest', camOffset: [0, 0.96, 2.95], lookOffset: [0, 0.92, 0] },
+      { label: '2. Head, Collar & Barefoot Foot', mode: 'rest', camOffset: [0.38, 1.66, 0.65], lookOffset: [0, 1.60, 0.02] },
+      { label: '3. Pro No-Gi Athlete — Back', mode: 'rest', camOffset: [0, 0.96, -2.95], lookOffset: [0, 0.92, 0] },
       { label: '4. Back Control (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [1.35, 1.05, -1.55] },
       { label: '5. Pre-Web (L4607 f3)', mode: 'pose', clipId: 'back_to_pre_web', frame: 3, camOffset: [1.35, 1.05, -1.55] },
       { label: '6. Spiderweb Leg Swing (L4626 f3)', mode: 'pose', clipId: 'to_spider_web', frame: 3, camOffset: [-1.45, 1.15, 1.55] },
@@ -122,8 +122,8 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
       ctx.fillStyle = '#161b23';
       ctx.fillRect(x, y, PANEL_W, HEADER_H);
       ctx.fillStyle = '#f3f5f8';
-      ctx.font = '600 13px "Plus Jakarta Sans", Inter, system-ui, sans-serif';
-      ctx.fillText(p.label, x + 12, y + 21);
+      ctx.font = '600 14px "Plus Jakarta Sans", Inter, system-ui, sans-serif';
+      ctx.fillText(p.label, x + 14, y + 22);
 
       ctx.drawImage(renderer.domElement, x, y + HEADER_H, PANEL_W, PANEL_H);
       ctx.strokeStyle = '#26303d';
@@ -142,7 +142,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     const c = canvasRef.current;
     if (!c) return;
     const a = document.createElement('a');
-    a.download = `grappling-lab-3d-v5-qa${debugAxes ? '-axes' : ''}.png`;
+    a.download = `grappling-lab-3d-v6-hd-qa${debugAxes ? '-axes' : ''}.png`;
     a.href = c.toDataURL('image/png');
     a.click();
   };
@@ -155,7 +155,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
           disabled={rendering}
           style={{ padding: '8px 14px', borderRadius: 6, border: '1px solid #3b82f6', background: '#2563eb', color: '#fff', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
         >
-          Export QA PNG
+          Export HD QA PNG (2400×1362)
         </button>
         <button
           onClick={() => setDebugAxes(!debugAxes)}
@@ -164,7 +164,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
           Debug Axes: {debugAxes ? 'ON' : 'OFF'}
         </button>
         <span style={{ fontSize: 12, color: '#93a2b4' }}>
-          {rendering ? 'Rendering 12-panel v5 QA sheet...' : `12 panels ready · Anti-Clip ${config.antiClip ? 'ON' : 'OFF'} · Kit ${config.kitStyle.toUpperCase()}`}
+          {rendering ? 'Rendering 12-panel HD v6 QA sheet...' : `12 HD panels ready · Kit ${config.kitStyle.toUpperCase()} · Anti-Clip ${config.antiClip ? 'ON' : 'OFF'}`}
         </span>
       </div>
       <div style={{ flex: 1, overflow: 'auto', padding: 16, display: 'flex', justifyContent: 'center', alignItems: 'flex-start' }}>
