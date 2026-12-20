@@ -6,6 +6,14 @@ import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
 import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
 import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
 import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
+import {
+  BodyCapsule,
+  CAMERA_GUARD_CONFIG,
+  computeSafeMaxPolarAngle,
+  createCameraCapsulePool,
+  enforceCameraClearance,
+  updateCameraCapsulePool,
+} from './cameraGuard';
 import { resolveFrameCollisions } from './collisionSolver';
 import { DEFAULT_GRAPPLE3D_CONFIG, Grapple3DConfig, resolveQualityTier } from './config';
 import { DecodedFrame, decodeFrameString, mirrorFrame } from './decoder';
@@ -46,6 +54,13 @@ export interface GrappleStageProps {
   onMetrics?: (metrics: RenderMetrics) => void;
   className?: string;
   style?: React.CSSProperties;
+}
+
+function responsiveFov(aspect: number): number {
+  const baseFov = 38;
+  if (aspect >= 1.0) return baseFov;
+  const tanHalf = Math.tan(THREE.MathUtils.degToRad(baseFov * 0.5));
+  return Math.min(62, THREE.MathUtils.radToDeg(2 * Math.atan(tanHalf / Math.max(0.50, aspect))));
 }
 
 function frameCamera(
@@ -95,6 +110,12 @@ function frameCamera(
     if (cam.position.y < 0.25) cam.position.y = Math.max(0.35, neck.y + 0.3);
   }
   ctrl.update();
+  const frameCaps = createCameraCapsulePool();
+  const capCount = updateCameraCapsulePool(frameCaps, base);
+  if (capCount > 0) {
+    enforceCameraClearance(cam.position, ctrl.target, frameCaps, capCount);
+    cam.lookAt(ctrl.target);
+  }
 }
 
 export const GrappleStage: React.FC<GrappleStageProps> = ({
@@ -155,6 +176,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   };
 
   const internalFrameRef = useRef<number>(frameIndex);
+  const needsRenderRef = useRef<boolean>(true);
   const rigsRef = useRef<[FighterRigInstance, FighterRigInstance] | null>(null);
   const studioRef = useRef<StudioRig | null>(null);
   const camRef = useRef<THREE.PerspectiveCamera | null>(null);
@@ -165,10 +187,12 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
 
   useEffect(() => {
     if (!playing) internalFrameRef.current = frameIndex;
+    needsRenderRef.current = true;
   }, [frameIndex, playing]);
 
   useEffect(() => {
     internalFrameRef.current = 0;
+    needsRenderRef.current = true;
   }, [clipKey]);
 
   useEffect(() => {
@@ -179,6 +203,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       rigsRef.current[0].setDebugAxes(debugAxes);
       rigsRef.current[1].setDebugAxes(debugAxes);
     }
+    needsRenderRef.current = true;
   }, [config, debugAxes]);
 
   // Swap quality settings (pixelRatio, shadow resolution, GTAO composer) WITHOUT recreating WebGLRenderer or rigs!
@@ -227,6 +252,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         composerRef.current = null;
       }
     }
+    needsRenderRef.current = true;
   }, [resolvedQuality]);
 
   useEffect(() => {
@@ -251,12 +277,31 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
 
     const scene = new THREE.Scene();
     sceneRef.current = scene;
-    const camera = new THREE.PerspectiveCamera(38, initW / initH, 0.04, 50);
+    const initAspect = initW / initH;
+    const camera = new THREE.PerspectiveCamera(
+      responsiveFov(initAspect),
+      initAspect,
+      CAMERA_GUARD_CONFIG.near,
+      CAMERA_GUARD_CONFIG.far
+    );
     camRef.current = camera;
 
+    const glCtx = renderer.getContext();
+    const dbgExt = glCtx.getExtension('WEBGL_debug_renderer_info');
+    const gpuStr = String(glCtx.getParameter(dbgExt ? dbgExt.UNMASKED_RENDERER_WEBGL : glCtx.RENDERER));
+    const isSoftGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpuStr);
+
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
+    controls.enableDamping = !isSoftGl;
     controls.dampingFactor = 0.08;
+    controls.minDistance = CAMERA_GUARD_CONFIG.minDistance;
+    controls.maxDistance = CAMERA_GUARD_CONFIG.maxDistance;
+    controls.minPolarAngle = CAMERA_GUARD_CONFIG.minPolarAngle;
+    controls.maxPolarAngle = CAMERA_GUARD_CONFIG.maxPolarAngle;
+    const onControlChange = () => {
+      needsRenderRef.current = true;
+    };
+    controls.addEventListener('change', onControlChange);
     ctrlRef.current = controls;
 
     frameCamera(
@@ -267,6 +312,9 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       liveRef.current.cameraPreset,
       liveRef.current.mirror
     );
+
+    const camCapsules: BodyCapsule[] = createCameraCapsulePool();
+    let camCapsuleCount = 0;
 
     const studio = setupStudioLighting(renderer, scene, liveRef.current.config, preloadedAsset?.textures ?? null);
     studioRef.current = studio;
@@ -315,6 +363,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       r1.setDebugAxes(liveRef.current.debugAxes);
       scene.add(r0.group, r1.group);
       rigsRef.current = [r0, r1];
+      needsRenderRef.current = true;
     };
     initAsset().catch((e) => console.error('[GrappleStage] Asset load failed:', e));
 
@@ -325,9 +374,19 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
 
       const st = liveRef.current;
       const df = st.decodedFrames;
+      const maxIdx = Math.max(0, df.length - 1);
+      const isAnimating = st.playing && maxIdx > 0;
+      const curDist = camera.position.distanceTo(controls.target);
+      controls.maxPolarAngle = computeSafeMaxPolarAngle(controls.target.y, curDist);
+      const camMoved = controls.update();
+
+      if (!isAnimating && !camMoved && !needsRenderRef.current) {
+        return;
+      }
+      needsRenderRef.current = false;
+
       if (df.length > 0) {
-        const maxIdx = Math.max(0, df.length - 1);
-        if (st.playing && maxIdx > 0) {
+        if (isAnimating) {
           internalFrameRef.current = (internalFrameRef.current + dt * 5.0 * st.speed) % maxIdx;
           tickAccum += dt;
           if (tickAccum >= 0.066) {
@@ -349,10 +408,17 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
           rigsRef.current[0].updateAoCapsules(liveFrame[0], liveFrame[1], st.config.limbThicknessScale);
           rigsRef.current[1].updateAoCapsules(liveFrame[1], liveFrame[0], st.config.limbThicknessScale);
           studio.updateFrameContact(liveFrame, computeFrameCentroid(liveFrame));
+          camCapsuleCount = updateCameraCapsulePool(camCapsules, liveFrame, st.config.limbThicknessScale);
         }
       }
 
-      controls.update();
+      if (camCapsuleCount > 0) {
+        const clearance = enforceCameraClearance(camera.position, controls.target, camCapsules, camCapsuleCount);
+        if (clearance.adjusted) {
+          camera.lookAt(controls.target);
+        }
+      }
+
       const comp = composerRef.current;
       if (comp) {
         try {
@@ -368,9 +434,9 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
 
       fpsAccum += dt;
       fpsCount++;
-      if (fpsAccum >= 0.5) {
+      if (fpsAccum >= 0.5 || !isAnimating) {
         st.onMetrics?.({
-          fps: Math.round(fpsCount / fpsAccum),
+          fps: isAnimating ? Math.round(fpsCount / Math.max(0.016, fpsAccum)) : 60,
           calls: renderer.info.render.calls,
           triangles: renderer.info.render.triangles,
           qualityTier: composerRef.current ? 'ULTRA (GTAO+SMAA)' : st.resolvedQuality.toUpperCase(),
@@ -385,10 +451,13 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       for (const entry of entries) {
         const w = Math.max(1, Math.floor(entry.contentRect.width));
         const h = Math.max(1, Math.floor(entry.contentRect.height));
-        camera.aspect = w / h;
+        const aspect = w / h;
+        camera.aspect = aspect;
+        camera.fov = responsiveFov(aspect);
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
         composerRef.current?.setSize(w, h);
+        needsRenderRef.current = true;
       }
     });
     ro.observe(container);
@@ -397,6 +466,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       disposed = true;
       cancelAnimationFrame(rafId);
       ro.disconnect();
+      controls.removeEventListener('change', onControlChange);
       controls.dispose();
       composerRef.current?.dispose();
       composerRef.current = null;
@@ -425,6 +495,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     const ctrl = ctrlRef.current;
     if (!cam || !ctrl) return;
     frameCamera(cam, ctrl, liveRef.current.decodedFrames, cameraMode, cameraPreset, mirror);
+    needsRenderRef.current = true;
   }, [cameraMode, cameraPreset, presetNonce, mirror, clipKey]);
 
   return (

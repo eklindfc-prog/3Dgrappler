@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { CAMERA_GUARD_CONFIG } from '../grapple3d/cameraGuard';
 import { resolveFrameCollisions } from '../grapple3d/collisionSolver';
 import { Grapple3DConfig } from '../grapple3d/config';
 import { DecodedFrame, decodeFrameString, GrappleClip, mirrorFrame } from '../grapple3d/decoder';
@@ -27,11 +28,11 @@ const PANEL_W = 600;
 const PANEL_H = 420;
 const COLS = 4;
 const ROWS = 3;
-const HEADER_H = 34;
+const HEADER_H = 36;
 
 const QA_PANELS: QaPanel[] = [
   { label: '1. Seamless Skinned Athlete — Front', mode: 'rest', camOffset: [0, 0.96, 2.95], lookOffset: [0, 0.92, 0] },
-  { label: '2. 1.5K Head, Eyes & Collar Close-Up', mode: 'rest', camOffset: [0.36, 1.66, 0.62], lookOffset: [0, 1.61, 0.02] },
+  { label: '2. Sculpted Head & Collar Close-Up', mode: 'rest', camOffset: [0.36, 1.66, 0.62], lookOffset: [0, 1.61, 0.02] },
   { label: '3. Seamless Skinned Athlete — Back', mode: 'rest', camOffset: [0, 0.96, -2.95], lookOffset: [0, 0.92, 0] },
   { label: '4. Back Control + Dual Capsule AO (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [1.35, 1.05, -1.55] },
   { label: '5. Pre-Web + Mat Contact AO (L4607 f3)', mode: 'pose', clipId: 'back_to_pre_web', frame: 3, camOffset: [1.35, 1.05, -1.55] },
@@ -61,11 +62,15 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
   // Create WebGL scene & rigs ONCE per mounted asset
   useEffect(() => {
     const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
-    renderer.setPixelRatio(2);
+    const gl = renderer.getContext();
+    const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+    const gpuStr = String(gl.getParameter(dbg ? dbg.UNMASKED_RENDERER_WEBGL : gl.RENDERER));
+    const isSoftGl = /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpuStr);
+    renderer.setPixelRatio(isSoftGl ? 1 : 2);
     renderer.setSize(PANEL_W, PANEL_H);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(36, PANEL_W / PANEL_H, 0.04, 50);
+    const camera = new THREE.PerspectiveCamera(36, PANEL_W / PANEL_H, CAMERA_GUARD_CONFIG.near, CAMERA_GUARD_CONFIG.far);
     const studio = setupStudioLighting(renderer, scene, { ...config, quality: 'high' }, asset.textures);
 
     const rig0 = createFighterRig(asset, 0, config);
@@ -91,6 +96,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     if (!outCanvas || !h) return;
 
     setRendering(true);
+    const isLight = config.theme === 'light';
     const totalW = COLS * PANEL_W;
     const totalH = ROWS * (PANEL_H + HEADER_H);
     outCanvas.width = totalW;
@@ -100,7 +106,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
 
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    ctx.fillStyle = '#0e1116';
+    ctx.fillStyle = isLight ? '#dfe5ee' : '#0c1017';
     ctx.fillRect(0, 0, totalW, totalH);
 
     const { renderer, scene, camera, studio, rigs } = h;
@@ -159,14 +165,14 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
 
       renderer.render(scene, camera);
 
-      ctx.fillStyle = '#161b23';
+      ctx.fillStyle = isLight ? '#f4f7fb' : '#121824';
       ctx.fillRect(x, y, PANEL_W, HEADER_H);
-      ctx.fillStyle = '#f3f5f8';
-      ctx.font = '600 14px "Plus Jakarta Sans", Inter, system-ui, sans-serif';
-      ctx.fillText(p.label, x + 14, y + 22);
+      ctx.fillStyle = isLight ? '#0f172a' : '#f1f5f9';
+      ctx.font = '600 14px "Plus Jakarta Sans", system-ui, sans-serif';
+      ctx.fillText(p.label, x + 14, y + 23);
 
       ctx.drawImage(renderer.domElement, x, y + HEADER_H, PANEL_W, PANEL_H);
-      ctx.strokeStyle = '#26303d';
+      ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.14)' : 'rgba(148,163,184,0.18)';
       ctx.lineWidth = 2;
       ctx.strokeRect(x + 1, y + 1, PANEL_W - 2, PANEL_H + HEADER_H - 2);
     });
@@ -188,27 +194,28 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
   };
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%', background: '#0e1116' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 16px', background: '#141920', borderBottom: '1px solid #252f3c' }}>
-        <button
-          onClick={exportPng}
-          disabled={rendering}
-          style={{ padding: '8px 14px', borderRadius: 6, border: '1px solid #3b82f6', background: '#2563eb', color: '#fff', fontWeight: 600, fontSize: 13, cursor: 'pointer' }}
-        >
-          Export 2× SSAA HD QA PNG (2400×1362)
-        </button>
-        <button
-          onClick={() => setDebugAxes((v) => !v)}
-          style={{ padding: '8px 12px', borderRadius: 6, border: '1px solid #2e3947', background: debugAxes ? '#243a54' : '#1b222c', color: '#f3f5f8', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
-        >
-          Debug Axes: {debugAxes ? 'ON' : 'OFF'}
-        </button>
-        <span style={{ fontSize: 12, color: '#93a2b4' }}>
-          {rendering ? 'Rendering 2× supersampled v9.1 QA sheet...' : `12 SSAA panels · SkinnedMesh v9.1 · Contact AO ${config.contactAo ? 'ON' : 'OFF'}`}
+    <div className="gl-qa-wrap">
+      <div className="gl-qa-bar">
+        <div className="gl-qa-bar-left">
+          <button type="button" onClick={exportPng} disabled={rendering} className="gl-primary-btn">
+            <span className="gl-desktop-only">Export 2× SSAA HD QA PNG (2400×1368)</span>
+            <span className="gl-mobile-only">Export HD PNG</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDebugAxes((v) => !v)}
+            className={`gl-ctrl-btn ${debugAxes ? 'is-active' : ''}`}
+            style={{ height: 34, padding: '0 12px' }}
+          >
+            Debug Axes: {debugAxes ? 'On' : 'Off'}
+          </button>
+        </div>
+        <span className="gl-qa-meta">
+          {rendering ? 'Rendering 2× supersampled QA sheet...' : `12 SSAA panels · Contact AO ${config.contactAo ? 'On' : 'Off'}`}
         </span>
       </div>
-      <div style={{ flex: 1, overflow: 'auto', padding: 16, display: 'flex', justifyContent: 'center', alignItems: 'flex-start' }}>
-        <canvas ref={canvasRef} style={{ maxWidth: '100%', height: 'auto', borderRadius: 8, boxShadow: '0 8px 30px rgba(0,0,0,0.45)' }} />
+      <div className="gl-qa-scroll">
+        <canvas ref={canvasRef} className="gl-qa-canvas" />
       </div>
     </div>
   );

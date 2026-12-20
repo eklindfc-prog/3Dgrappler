@@ -1,9 +1,20 @@
 import * as THREE from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { GL_LINK_PATH } from './brandMark';
 import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES } from './config';
 import { DecodedFrame, PlayerJoints } from './decoder';
+import { MAT_PANEL_CONFIG } from './matShaderMath';
+import { smoothAthleteGeometryNormals } from './normalSmoother';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
+import {
+  attachHandFootDetails,
+  createEnhancedSkinNormalMap,
+  createProceduralFabricMaps,
+  createProceduralMatVinylMaps,
+  createProceduralSkinRoughnessMap,
+} from './skinEnhancer';
 
 export type MaterialSlotName =
   | 'mat_head'
@@ -16,15 +27,19 @@ export type MaterialSlotName =
   | 'mat_sole';
 
 export interface SharedTexturePack {
-  lycraNormal: THREE.Texture;
-  ripstopNormal: THREE.Texture;
+  lycraBump: THREE.Texture;
+  lycraRough: THREE.Texture;
+  ripstopBump: THREE.Texture;
+  ripstopRough: THREE.Texture;
   skinNormal: THREE.Texture;
+  skinRough: THREE.Texture;
+  matVinylBump: THREE.Texture;
+  matVinylRough: THREE.Texture;
   tatamiDark: THREE.Texture;
   tatamiLight: THREE.Texture;
-  faceP0Albedo: THREE.Texture;
-  faceP0Rough: THREE.Texture;
-  faceP1Albedo: THREE.Texture;
-  faceP1Rough: THREE.Texture;
+  matLogo: THREE.Texture;
+  matLogoAspect: number;
+  matEmblem: THREE.Texture;
   dispose: () => void;
 }
 
@@ -46,29 +61,6 @@ function makeFallbackTexture(r: number, g: number, b: number, isSrgb: boolean): 
   if (isSrgb) tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
-}
-
-let faceDiagnosticsLogged = false;
-
-async function logFaceTextureStatus(url: string, tex: THREE.Texture, usedFallback: boolean): Promise<void> {
-  const resolvedUrl = new URL(url, window.location.href).href;
-  let statusText = 'unknown';
-  try {
-    let res = await fetch(resolvedUrl, { method: 'HEAD' });
-    if (!res.ok && res.status === 405) {
-      res = await fetch(resolvedUrl, { method: 'GET' });
-    }
-    statusText = `${res.status} ${res.statusText || ''}`.trim();
-  } catch (err) {
-    statusText = `fetch error: ${err instanceof Error ? err.message : String(err)}`;
-  }
-  const img = tex.image as { width?: number; height?: number } | undefined;
-  const dims = img?.width && img?.height ? `${img.width}x${img.height}` : 'unknown';
-  if (usedFallback) {
-    console.warn(`[grapple3d] Face texture fallback active: ${resolvedUrl} (HTTP ${statusText}, size ${dims})`);
-  } else {
-    console.info(`[grapple3d] Face texture loaded: ${resolvedUrl} (HTTP ${statusText}, size ${dims}, flipY=${tex.flipY}, colorSpace=${tex.colorSpace})`);
-  }
 }
 
 async function loadTextureSafe(
@@ -97,105 +89,182 @@ async function loadTextureSafe(
   }
 }
 
+function makeEmptyTransparentTex(): THREE.DataTexture {
+  const tex = new THREE.DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, THREE.RGBAFormat);
+  tex.flipY = false;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function drawEmblemToContext(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  size: number
+): void {
+  const path = new Path2D(GL_LINK_PATH);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.scale(size / 100, size / 100);
+  // White upper-left link
+  ctx.fillStyle = '#F3F5F8';
+  ctx.fill(path);
+  // Cyan lower-right link (exact 180-degree rotation around 50, 50)
+  ctx.translate(50, 50);
+  ctx.rotate(Math.PI);
+  ctx.translate(-50, -50);
+  ctx.fillStyle = '#4FE5F2';
+  ctx.fill(path);
+  ctx.restore();
+}
+
+function createVectorMatEmblemTexture(maxAniso = 8): THREE.Texture {
+  if (typeof document === 'undefined' || typeof Path2D === 'undefined') {
+    return makeEmptyTransparentTex();
+  }
+  const size = 2048;
+  const canvas = document.createElement('canvas');
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return makeEmptyTransparentTex();
+  ctx.clearRect(0, 0, size, size);
+  drawEmblemToContext(ctx, 0, 0, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.flipY = false;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = Math.min(8, maxAniso);
+  tex.needsUpdate = true;
+  return tex;
+}
+
+async function createVectorMatWordmarkTexture(
+  maxAniso = 8
+): Promise<{ tex: THREE.Texture; aspect: number }> {
+  if (typeof document === 'undefined' || typeof Path2D === 'undefined') {
+    return { tex: makeEmptyTransparentTex(), aspect: 5.5 };
+  }
+  if (typeof document.fonts !== 'undefined') {
+    try {
+      await Promise.race([
+        document.fonts.load('700 220px "Plus Jakarta Sans"'),
+        new Promise((resolve) => setTimeout(resolve, 600)),
+      ]);
+    } catch {
+      // Fallback to system sans-serif if font loading is blocked
+    }
+  }
+  const w = 2048;
+  const h = 384;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return { tex: makeEmptyTransparentTex(), aspect: 5.5 };
+  ctx.clearRect(0, 0, w, h);
+
+  ctx.font = '700 224px "Plus Jakarta Sans", system-ui, -apple-system, sans-serif';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'left';
+
+  const iconSize = 370;
+  const iconToTextGap = 58;
+  const word1 = 'Grappling';
+  const wordGap = 54;
+  const word2 = 'Lab';
+  const w1 = ctx.measureText(word1).width;
+  const w2 = ctx.measureText(word2).width;
+  const totalW = iconSize * 0.52 + iconToTextGap + w1 + wordGap + w2;
+  const startX = (w - totalW) * 0.5;
+  const midY = h * 0.50;
+
+  // Offset draw so the tightly bounded emblem (x: 24..76 in 0..100) aligns flush at startX
+  drawEmblemToContext(ctx, startX - iconSize * 0.24, midY - iconSize * 0.5, iconSize);
+
+  const textX = startX + iconSize * 0.52 + iconToTextGap;
+  ctx.fillStyle = '#F3F5F8';
+  ctx.fillText(word1, textX, midY + 4);
+  ctx.fillStyle = '#4FE5F2';
+  ctx.fillText(word2, textX + w1 + wordGap, midY + 4);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.flipY = false;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = Math.min(8, maxAniso);
+  tex.needsUpdate = true;
+  return { tex, aspect: w / h };
+}
+
 async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTexturePack> {
   const loader = new THREE.TextureLoader();
   const tDir = `${base}/textures`;
-  const faceP0Url = `${tDir}/face_p0_albedo.webp`;
-  const faceP1Url = `${tDir}/face_p1_albedo.webp`;
-  const [
-    lycraNormalRes,
-    ripstopNormalRes,
-    skinNormalRes,
-    tatamiDarkRes,
-    tatamiLightRes,
-    faceP0AlbedoRes,
-    faceP0RoughRes,
-    faceP1AlbedoRes,
-    faceP1RoughRes,
-  ] = await Promise.all([
-    loadTextureSafe(loader, `${tDir}/lycra_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
-    loadTextureSafe(loader, `${tDir}/ripstop_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
-    loadTextureSafe(loader, `${tDir}/skin_normal.png`, { repeat: 3, maxAniso, fallbackRgb: [128, 128, 255] }),
+  const [tatamiDarkRes, tatamiLightRes, matLogoRes] = await Promise.all([
     loadTextureSafe(loader, `${tDir}/tatami_dark.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [31, 37, 47] }),
     loadTextureSafe(loader, `${tDir}/tatami_light.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [207, 214, 224] }),
-    loadTextureSafe(loader, faceP0Url, { srgb: true, maxAniso, fallbackRgb: [200, 146, 114] }),
-    loadTextureSafe(loader, `${tDir}/face_p0_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
-    loadTextureSafe(loader, faceP1Url, { srgb: true, maxAniso, fallbackRgb: [181, 127, 97] }),
-    loadTextureSafe(loader, `${tDir}/face_p1_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
+    createVectorMatWordmarkTexture(maxAniso),
   ]);
+  const matEmblem = createVectorMatEmblemTexture(maxAniso);
 
-  if (!faceDiagnosticsLogged && typeof window !== 'undefined') {
-    faceDiagnosticsLogged = true;
-    void Promise.all([
-      logFaceTextureStatus(faceP0Url, faceP0AlbedoRes.tex, faceP0AlbedoRes.usedFallback),
-      logFaceTextureStatus(faceP1Url, faceP1AlbedoRes.tex, faceP1AlbedoRes.usedFallback),
-    ]);
-  }
+  // Lightweight 256x256 procedural PBR CanvasTextures (zero external image dependencies)
+  const lycraMaps = createProceduralFabricMaps('lycra', maxAniso);
+  const ripstopMaps = createProceduralFabricMaps('ripstop', maxAniso);
+  const skinNormal = createEnhancedSkinNormalMap(maxAniso);
+  const skinRough = createProceduralSkinRoughnessMap(maxAniso);
+  const matVinylMaps = createProceduralMatVinylMaps(maxAniso);
 
-  const lycraNormal = lycraNormalRes.tex;
-  const ripstopNormal = ripstopNormalRes.tex;
-  const skinNormal = skinNormalRes.tex;
   const tatamiDark = tatamiDarkRes.tex;
   const tatamiLight = tatamiLightRes.tex;
-  const faceP0Albedo = faceP0AlbedoRes.tex;
-  const faceP0Rough = faceP0RoughRes.tex;
-  const faceP1Albedo = faceP1AlbedoRes.tex;
-  const faceP1Rough = faceP1RoughRes.tex;
+  const matLogo = matLogoRes.tex;
+  const matLogoAspect = matLogoRes.aspect;
 
-  const all = [
-    lycraNormal,
-    ripstopNormal,
+  const all: THREE.Texture[] = [
+    lycraMaps.bumpMap,
+    lycraMaps.roughnessMap,
+    ripstopMaps.bumpMap,
+    ripstopMaps.roughnessMap,
     skinNormal,
+    skinRough,
+    matVinylMaps.bumpMap,
+    matVinylMaps.roughnessMap,
     tatamiDark,
     tatamiLight,
-    faceP0Albedo,
-    faceP0Rough,
-    faceP1Albedo,
-    faceP1Rough,
+    matLogo,
+    matEmblem,
   ];
   return {
-    lycraNormal,
-    ripstopNormal,
+    lycraBump: lycraMaps.bumpMap,
+    lycraRough: lycraMaps.roughnessMap,
+    ripstopBump: ripstopMaps.bumpMap,
+    ripstopRough: ripstopMaps.roughnessMap,
     skinNormal,
+    skinRough,
+    matVinylBump: matVinylMaps.bumpMap,
+    matVinylRough: matVinylMaps.roughnessMap,
     tatamiDark,
     tatamiLight,
-    faceP0Albedo,
-    faceP0Rough,
-    faceP1Albedo,
-    faceP1Rough,
+    matLogo,
+    matLogoAspect,
+    matEmblem,
     dispose() {
       for (const t of all) t.dispose();
     },
   };
 }
 
-function createGymSoftboxEnvironment(renderer: THREE.WebGLRenderer): { tex: THREE.Texture; dispose: () => void } {
+function createStudioRoomEnvironment(renderer: THREE.WebGLRenderer): { tex: THREE.Texture; dispose: () => void } {
   const pmrem = new THREE.PMREMGenerator(renderer);
-  const envScene = new THREE.Scene();
-  envScene.background = new THREE.Color('#141922');
-
-  const boxGeo = new THREE.PlaneGeometry(1, 1);
-  const addSoftbox = (pos: [number, number, number], scale: [number, number], color: string, intensity: number) => {
-    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity), side: THREE.DoubleSide });
-    const mesh = new THREE.Mesh(boxGeo, mat);
-    mesh.position.set(pos[0], pos[1], pos[2]);
-    mesh.scale.set(scale[0], scale[1], 1);
-    mesh.lookAt(0, 0, 0);
-    envScene.add(mesh);
-    return mat;
-  };
-
-  const mats = [
-    addSoftbox([0, 6.5, 0], [8.5, 8.5], '#fffbf5', 2.0),
-    addSoftbox([4.5, 3.8, 4.0], [5.0, 4.0], '#fff3e4', 1.55),
-    addSoftbox([-5.0, 3.2, -4.5], [5.5, 4.0], '#c9e0ff', 1.35),
-    addSoftbox([-4.5, 2.2, 4.0], [4.5, 3.5], '#d9e3f0', 0.70),
-    addSoftbox([0, -4.0, 0], [10.0, 10.0], '#242b36', 0.45),
-  ];
-
-  const rt = pmrem.fromScene(envScene, 0.08);
-  boxGeo.dispose();
-  mats.forEach((m) => m.dispose());
+  const roomEnv = new RoomEnvironment();
+  const rt = pmrem.fromScene(roomEnv, 0.04);
+  roomEnv.dispose();
   pmrem.dispose();
 
   return {
@@ -219,6 +288,8 @@ export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrap
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
+    // Compute position-welded smooth vertex normals across UV & material seams (topology/UVs/weights untouched)
+    smoothAthleteGeometryNormals(gltf.scene);
     return { templateRoot: gltf.scene, meta, textures };
   })().catch((err) => {
     // Evict failed promise so retries can recover cleanly
@@ -247,40 +318,103 @@ export function setupStudioLighting(
   initialTextures?: SharedTexturePack | null
 ): StudioRig {
   let qTier = resolveQualityTier(cfg.quality);
+  renderer.outputColorSpace = THREE.SRGBColorSpace;
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.98;
+  renderer.toneMappingExposure = 0.90;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-  const envRig = createGymSoftboxEnvironment(renderer);
+  const envRig = createStudioRoomEnvironment(renderer);
   scene.environment = envRig.tex;
 
   const surf = THEME_SURFACES[cfg.theme];
   scene.environmentIntensity = cfg.envIntensity;
   scene.background = new THREE.Color(surf.bg);
+  scene.fog = new THREE.Fog(surf.bg, 4.4, 9.2);
 
-  const hemi = new THREE.HemisphereLight('#ffffff', '#5a687a', 0.48);
+  // Subtle photographic studio cyclorama dome (direct sRGB output so floor perimeter fade matches bit-for-bit)
+  const domeGeo = new THREE.SphereGeometry(26, 20, 12);
+  const getDomePalette = (theme: Grapple3DConfig['theme']) =>
+    theme === 'dark'
+      ? {
+          bottom: new THREE.Vector3(0.044, 0.060, 0.094),
+          horizon: new THREE.Vector3(0.0588, 0.0784, 0.1216),
+          zenith: new THREE.Vector3(0.102, 0.140, 0.208),
+        }
+      : {
+          bottom: new THREE.Vector3(0.825, 0.858, 0.902),
+          horizon: new THREE.Vector3(0.8745, 0.9020, 0.9373),
+          zenith: new THREE.Vector3(0.952, 0.968, 0.986),
+        };
+  const initDome = getDomePalette(cfg.theme);
+  const domeMat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    toneMapped: false,
+    uniforms: {
+      uBottom: { value: initDome.bottom.clone() },
+      uHorizon: { value: initDome.horizon.clone() },
+      uZenith: { value: initDome.zenith.clone() },
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vDir;
+      uniform vec3 uBottom;
+      uniform vec3 uHorizon;
+      uniform vec3 uZenith;
+      void main() {
+        float y = clamp(vDir.y, -1.0, 1.0);
+        vec3 col = y < 0.0
+          ? mix(uHorizon, uBottom, smoothstep(0.0, 0.35, -y))
+          : mix(uHorizon, uZenith, pow(smoothstep(0.05, 0.84, y), 0.82));
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+  });
+  const domeMesh = new THREE.Mesh(domeGeo, domeMat);
+  domeMesh.renderOrder = -10;
+  scene.add(domeMesh);
+
+  // Restrained cool sky / deep mat bounce hemisphere so directional 3-point contrast shines
+  const hemi = new THREE.HemisphereLight('#cedeff', '#1e2634', 0.25);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight('#fffaf2', cfg.keyIntensity);
-  keyLight.position.set(2.4, 5.2, 2.8);
+  // 1. Key Light: warm-neutral upper front-side directional light with tightened contact-shadow frustum
+  const keyLight = new THREE.DirectionalLight('#fff3e0', cfg.keyIntensity);
+  keyLight.position.set(2.5, 3.8, 3.1);
   keyLight.castShadow = true;
   const shadowRes = qTier === 'mobile' ? 1024 : 2048;
   keyLight.shadow.mapSize.set(shadowRes, shadowRes);
-  keyLight.shadow.camera.near = 0.6;
-  keyLight.shadow.camera.far = 13;
-  keyLight.shadow.camera.left = -1.85;
-  keyLight.shadow.camera.right = 1.85;
-  keyLight.shadow.camera.top = 1.85;
-  keyLight.shadow.camera.bottom = -1.85;
-  keyLight.shadow.bias = -0.0003;
-  keyLight.shadow.normalBias = 0.012;
+  keyLight.shadow.camera.near = 0.8;
+  keyLight.shadow.camera.far = 9.5;
+  keyLight.shadow.camera.left = -1.35;
+  keyLight.shadow.camera.right = 1.35;
+  keyLight.shadow.camera.top = 1.35;
+  keyLight.shadow.camera.bottom = -1.35;
+  keyLight.shadow.camera.updateProjectionMatrix();
+  keyLight.shadow.bias = -0.00018;
+  keyLight.shadow.normalBias = 0.018;
+  keyLight.shadow.radius = 2.4;
   scene.add(keyLight);
   scene.add(keyLight.target);
 
-  const rimLight = new THREE.DirectionalLight('#cce2ff', cfg.rimIntensity);
-  rimLight.position.set(-3.0, 3.2, -3.4);
+  // 2. Fill Light: reduced cool-tinted shadow lift (~40% lower) for deeper sculpted contrast
+  const fillLight = new THREE.DirectionalLight('#bcd6f6', 0.26);
+  fillLight.position.set(-2.9, 1.9, 2.5);
+  scene.add(fillLight);
+
+  // 3. Rim Light: dedicated back/edge kicker carving crisp silhouette separation from the dark mat
+  const rimLight = new THREE.DirectionalLight('#d4ebff', cfg.rimIntensity);
+  rimLight.position.set(-2.6, 2.15, -3.2);
   scene.add(rimLight);
+  scene.add(rimLight.target);
 
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
   let sharedTex: SharedTexturePack | null = initialTextures ?? null;
@@ -288,19 +422,39 @@ export function setupStudioLighting(
 
   const floorContacts: THREE.Vector4[] = Array.from({ length: FLOOR_CONTACT_COUNT }, () => new THREE.Vector4(0, 5, 0, 0.01));
   const uFloorAoEnabled = { value: cfg.contactAo ? 1.0 : 0.0 };
+  const uFloorThemeDark = { value: cfg.theme === 'dark' ? 1.0 : 0.0 };
+  const uFloorHorizonColor = { value: initDome.horizon.clone() };
+  const uFloorFocusCenter = { value: new THREE.Vector2(0, 0) };
 
-  const matGeo = new THREE.CircleGeometry(5.8, 72);
+  const emptyLogoTex = makeEmptyTransparentTex();
+  const uFloorLogoTex: { value: THREE.Texture } = { value: sharedTex?.matLogo ?? emptyLogoTex };
+  const uFloorLogoAspect = { value: sharedTex?.matLogoAspect ?? 5.33 };
+  const uFloorEmblemTex: { value: THREE.Texture } = { value: sharedTex?.matEmblem ?? emptyLogoTex };
+  const uFloorLogoEnabled = { value: sharedTex?.matLogo ? 1.0 : 0.0 };
+
+  const matGeo = new THREE.CircleGeometry(10.5, 96);
   const initialMap = sharedTex ? (cfg.theme === 'dark' ? sharedTex.tatamiDark : sharedTex.tatamiLight) : null;
   const matMaterial = new THREE.MeshStandardMaterial({
     color: initialMap ? new THREE.Color('#ffffff') : new THREE.Color(surf.matBase),
     map: initialMap,
+    bumpMap: sharedTex?.matVinylBump ?? null,
+    bumpScale: 0.0032,
+    roughnessMap: sharedTex?.matVinylRough ?? null,
     roughness: 0.90,
     metalness: 0.0,
+    envMapIntensity: 0.15,
   });
-  matMaterial.customProgramCacheKey = () => 'gl-v91-tatami-floor-contact-ao';
+  matMaterial.customProgramCacheKey = () => 'gl-v104-tatami-floor-panel-seams-vignette-ao';
   matMaterial.onBeforeCompile = (shader) => {
     shader.uniforms.uFloorContacts = { value: floorContacts };
     shader.uniforms.uFloorAoEnabled = uFloorAoEnabled;
+    shader.uniforms.uFloorThemeDark = uFloorThemeDark;
+    shader.uniforms.uFloorHorizonColor = uFloorHorizonColor;
+    shader.uniforms.uFloorFocusCenter = uFloorFocusCenter;
+    shader.uniforms.uFloorLogoTex = uFloorLogoTex;
+    shader.uniforms.uFloorLogoAspect = uFloorLogoAspect;
+    shader.uniforms.uFloorEmblemTex = uFloorEmblemTex;
+    shader.uniforms.uFloorLogoEnabled = uFloorLogoEnabled;
     shader.vertexShader = shader.vertexShader
       .replace('#include <common>', `#include <common>\nvarying vec3 vFloorWorldPos;`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>\nvFloorWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
@@ -310,11 +464,174 @@ export function setupStudioLighting(
         `#include <common>
         varying vec3 vFloorWorldPos;
         uniform vec4 uFloorContacts[${FLOOR_CONTACT_COUNT}];
-        uniform float uFloorAoEnabled;`
+        uniform float uFloorAoEnabled;
+        uniform float uFloorThemeDark;
+        uniform vec3 uFloorHorizonColor;
+        uniform vec2 uFloorFocusCenter;
+        uniform sampler2D uFloorLogoTex;
+        uniform float uFloorLogoAspect;
+        uniform sampler2D uFloorEmblemTex;
+        uniform float uFloorLogoEnabled;
+
+        float matTileHash(vec2 p) {
+          vec3 p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
+          p3 += dot(p3, p3.yzx + 33.33);
+          return fract((p3.x + p3.y) * p3.z);
+        }`
+      )
+      .replace(
+        '#include <color_fragment>',
+        `#include <color_fragment>
+        // Restore rich dark charcoal mat surface in dark theme before compositing crisp logo/markings
+        if (uFloorThemeDark > 0.5) {
+          diffuseColor.rgb *= vec3(0.74, 0.76, 0.80);
+        }
+
+        // Procedural 2.0m x 1.0m staggered brick-bond competition mat panels in world-space XZ
+        vec2 matCoord = vFloorWorldPos.xz + vec2(${MAT_PANEL_CONFIG.originOffsetX.toFixed(4)}, ${MAT_PANEL_CONFIG.originOffsetZ.toFixed(4)});
+        float matRow = floor(matCoord.y / ${MAT_PANEL_CONFIG.tileLength.toFixed(4)});
+        float matStagger = mod(matRow, 2.0) * ${MAT_PANEL_CONFIG.staggerOffset.toFixed(4)};
+        float matShiftedX = matCoord.x + matStagger;
+        float matCol = floor(matShiftedX / ${MAT_PANEL_CONFIG.tileWidth.toFixed(4)});
+        vec2 matTileId = vec2(matCol, matRow);
+
+        float matLocalX = matShiftedX - matCol * ${MAT_PANEL_CONFIG.tileWidth.toFixed(4)};
+        float matLocalZ = matCoord.y - matRow * ${MAT_PANEL_CONFIG.tileLength.toFixed(4)};
+        float matDistX = min(matLocalX, ${MAT_PANEL_CONFIG.tileWidth.toFixed(4)} - matLocalX);
+        float matDistZ = min(matLocalZ, ${MAT_PANEL_CONFIG.tileLength.toFixed(4)} - matLocalZ);
+
+        // Derivative-filtered recessed seam (~8.4mm wide) and analytical rounded bevel lip
+        vec2 matFw = fwidth(vFloorWorldPos.xz);
+        float matAaX = max(0.0012, matFw.x * 0.85);
+        float matAaZ = max(0.0012, matFw.y * 0.85);
+        float matFadeX = 1.0 - smoothstep(0.008, 0.036, matFw.x);
+        float matFadeZ = 1.0 - smoothstep(0.008, 0.036, matFw.y);
+
+        float seamGrooveX = (1.0 - smoothstep(0.0014, ${MAT_PANEL_CONFIG.seamHalfWidth.toFixed(4)} + matAaX, matDistX)) * (0.35 + 0.65 * matFadeX);
+        float seamGrooveZ = (1.0 - smoothstep(0.0014, ${MAT_PANEL_CONFIG.seamHalfWidth.toFixed(4)} + matAaZ, matDistZ)) * (0.35 + 0.65 * matFadeZ);
+        float seamCrease = clamp(seamGrooveX + seamGrooveZ - seamGrooveX * seamGrooveZ * 0.35, 0.0, 1.0);
+
+        float bevelSpan = ${(MAT_PANEL_CONFIG.bevelOuterWidth - 0.002).toFixed(4)};
+        float matTx = clamp((matDistX - 0.0020) / bevelSpan, 0.0, 1.0);
+        float matTz = clamp((matDistZ - 0.0020) / bevelSpan, 0.0, 1.0);
+        float bevelSlopeX = 4.0 * matTx * (1.0 - matTx) * matFadeX;
+        float bevelSlopeZ = 4.0 * matTz * (1.0 - matTz) * matFadeZ;
+        float bevelDirX = matLocalX < ${(0.5 * MAT_PANEL_CONFIG.tileWidth).toFixed(4)} ? -1.0 : 1.0;
+        float bevelDirZ = matLocalZ < ${(0.5 * MAT_PANEL_CONFIG.tileLength).toFixed(4)} ? -1.0 : 1.0;
+        vec2 seamBevelXZ = vec2(bevelDirX * bevelSlopeX, bevelDirZ * bevelSlopeZ) * ${MAT_PANEL_CONFIG.bevelSlopeStrength.toFixed(4)};
+
+        // Subtle ±2.2% per-tile hash variation in albedo & roughness so adjacent vinyl panels catch light uniquely
+        float tileHashAlbedo = matTileHash(matTileId) * 2.0 - 1.0;
+        float tileHashRough = matTileHash(matTileId + vec2(37.17, 19.43)) * 2.0 - 1.0;
+        float tileAlbedoScale = 1.0 + tileHashAlbedo * ${MAT_PANEL_CONFIG.albedoVariance.toFixed(4)};
+        float tileRoughDelta = tileHashRough * ${MAT_PANEL_CONFIG.roughnessVariance.toFixed(4)};
+        diffuseColor.rgb *= tileAlbedoScale;
+
+        float arenaR = length(vFloorWorldPos.xz);
+        float glInkMask = 0.0;
+        // Subtle competition mat outer zone band & refined tournament rings framing the giant emblem
+        float safetyBand = smoothstep(2.63, 2.71, arenaR) * (1.0 - smoothstep(3.95, 4.10, arenaR));
+        vec3 safetyTint = uFloorThemeDark > 0.5 ? vec3(0.052, 0.072, 0.106) : vec3(0.56, 0.62, 0.70);
+        diffuseColor.rgb = mix(diffuseColor.rgb, safetyTint * tileAlbedoScale, safetyBand * (uFloorThemeDark > 0.5 ? 0.28 : 0.20));
+
+        float aaW = max(0.0055, fwidth(arenaR) * 1.25);
+        float outerRing = 1.0 - smoothstep(0.007, 0.007 + aaW, abs(arenaR - 2.65));
+        float innerRing = 1.0 - smoothstep(0.005, 0.005 + aaW, abs(arenaR - 1.62));
+        float crossMask = smoothstep(0.06, 0.13, arenaR) * (1.0 - smoothstep(0.24, 0.30, arenaR));
+        float crossLineX = 1.0 - smoothstep(0.004, 0.004 + aaW, abs(vFloorWorldPos.x));
+        float crossLineZ = 1.0 - smoothstep(0.004, 0.004 + aaW, abs(vFloorWorldPos.z));
+        float centerMark = max(crossLineX, crossLineZ) * crossMask * (1.0 - uFloorLogoEnabled);
+
+        vec3 lineCol = uFloorThemeDark > 0.5 ? vec3(0.32, 0.42, 0.56) : vec3(0.36, 0.43, 0.54);
+        float lineMix = uFloorThemeDark > 0.5
+          ? clamp(outerRing * 0.24 + innerRing * 0.16 + centerMark * 0.16, 0.0, 0.30)
+          : clamp(outerRing * 0.32 + innerRing * 0.20 + centerMark * 0.22, 0.0, 0.36);
+        diffuseColor.rgb = mix(diffuseColor.rgb, lineCol, lineMix);
+
+        // Supersampled vector Grappling Lab mat branding (hero-sized center emblem + bold outer wordmarks)
+        if (uFloorLogoEnabled > 0.5) {
+          vec2 camFwdXZ = normalize(vec2(-1.65, 1.85));
+          vec2 camRightXZ = vec2(-camFwdXZ.y, camFwdXZ.x);
+
+          // 1. Large hero center mat emblem framed cleanly inside the r=1.62m inner ring
+          float embSize = 4.30;
+          vec2 embUv = vec2(
+            0.5 + dot(vFloorWorldPos.xz, camRightXZ) / embSize,
+            0.5 - dot(vFloorWorldPos.xz, camFwdXZ) / embSize
+          );
+          float inEmb = step(0.0, embUv.x) * step(embUv.x, 1.0) * step(0.0, embUv.y) * step(embUv.y, 1.0);
+          vec4 embS = texture2D(uFloorEmblemTex, clamp(embUv, 0.0, 1.0));
+          float embMask = inEmb * embS.a;
+          if (embMask > 0.005) {
+            float isCyanE = smoothstep(0.08, 0.25, embS.g - embS.r);
+            vec3 darkEmb = pow(max(embS.rgb, vec3(0.0)), vec3(2.2));
+            vec3 lightEmb = mix(vec3(0.018, 0.030, 0.056), vec3(0.008, 0.255, 0.355), isCyanE);
+            vec3 embCol = (uFloorThemeDark > 0.5 ? darkEmb : lightEmb) * mix(1.0, tileAlbedoScale, 0.45);
+            float embOpacity = uFloorThemeDark > 0.5 ? 0.27 : 0.24;
+            diffuseColor.rgb = mix(diffuseColor.rgb, embCol, embMask * embOpacity);
+            glInkMask = max(glInkMask, embMask * 0.75);
+          }
+
+          // 2. Bold opposing wordmarks in the outer safety zone band
+          float logoDist = 3.35;
+          float logoW = 3.10;
+          float logoH = logoW / max(1.0, uFloorLogoAspect);
+
+          vec2 relB = vFloorWorldPos.xz - camFwdXZ * logoDist;
+          vec2 uvB = vec2(0.5 + dot(relB, camRightXZ) / logoW, 0.5 - dot(relB, camFwdXZ) / logoH);
+          float maskB = step(0.0, uvB.x) * step(uvB.x, 1.0) * step(0.0, uvB.y) * step(uvB.y, 1.0);
+          vec4 sampB = texture2D(uFloorLogoTex, clamp(uvB, 0.0, 1.0));
+
+          vec2 relF = vFloorWorldPos.xz + camFwdXZ * logoDist;
+          vec2 uvF = vec2(0.5 + dot(relF, -camRightXZ) / logoW, 0.5 - dot(relF, -camFwdXZ) / logoH);
+          float maskF = step(0.0, uvF.x) * step(uvF.x, 1.0) * step(0.0, uvF.y) * step(uvF.y, 1.0);
+          vec4 sampF = texture2D(uFloorLogoTex, clamp(uvF, 0.0, 1.0));
+
+          vec4 logoS = maskB > 0.5 ? sampB : sampF;
+          float logoMask = max(maskB, maskF) * logoS.a;
+          if (logoMask > 0.005) {
+            float isCyan = smoothstep(0.08, 0.25, logoS.g - logoS.r);
+            vec3 darkLogoCol = pow(max(logoS.rgb, vec3(0.0)), vec3(2.2));
+            vec3 lightLogoCol = mix(vec3(0.018, 0.030, 0.056), vec3(0.008, 0.255, 0.355), isCyan);
+            vec3 logoCol = (uFloorThemeDark > 0.5 ? darkLogoCol : lightLogoCol) * mix(1.0, tileAlbedoScale, 0.45);
+            float logoOpacity = uFloorThemeDark > 0.5 ? 0.84 : 0.88;
+            diffuseColor.rgb = mix(diffuseColor.rgb, logoCol, logoMask * logoOpacity);
+            glInkMask = max(glInkMask, logoMask);
+          }
+        }
+
+        // Smooth radial studio vignette centered on the active grappling zone
+        float focusR = length(vFloorWorldPos.xz - uFloorFocusCenter);
+        float vigT = smoothstep(${MAT_PANEL_CONFIG.vignetteInnerRadius.toFixed(2)}, ${MAT_PANEL_CONFIG.vignetteOuterRadius.toFixed(2)}, focusR);
+        float vigFloor = uFloorThemeDark > 0.5 ? ${MAT_PANEL_CONFIG.vignetteFloorDark.toFixed(2)} : ${MAT_PANEL_CONFIG.vignetteFloorLight.toFixed(2)};
+        float studioVignette = mix(1.0, vigFloor, vigT);
+        studioVignette = mix(studioVignette, mix(studioVignette, 1.0, ${MAT_PANEL_CONFIG.vignetteInkProtect.toFixed(2)}), glInkMask);
+        diffuseColor.rgb *= studioVignette;
+
+        // Subtle recessed seam crease darkening passing across vinyl & printed markings like real competition mats
+        float seamDarkAmt = uFloorThemeDark > 0.5 ? ${MAT_PANEL_CONFIG.creaseAlbedoDark.toFixed(2)} : ${MAT_PANEL_CONFIG.creaseAlbedoLight.toFixed(2)};
+        diffuseColor.rgb *= (1.0 - seamCrease * seamDarkAmt);`
+      )
+      .replace(
+        '#include <roughnessmap_fragment>',
+        `#include <roughnessmap_fragment>
+        // Per-tile vinyl roughness variance (±2.2%) + matte recessed seam groove
+        roughnessFactor = clamp(roughnessFactor + tileRoughDelta, 0.83, 0.94);
+        roughnessFactor = mix(roughnessFactor, 0.95, seamCrease * 0.75);
+        // Authentic subtle satin silk-screen sheen on printed mat ink without washing out dark charcoal
+        roughnessFactor = mix(roughnessFactor, clamp(0.68 + tileRoughDelta * 0.65, 0.64, 0.72), glInkMask * 0.55);`
+      )
+      .replace(
+        '#include <normal_fragment_maps>',
+        `#include <normal_fragment_maps>
+        // Analytical normal bevel along 2m x 1m panel edges so seams catch grazing rim & key light
+        vec3 seamNormalOffset = (viewMatrix * vec4(seamBevelXZ.x, 0.0, seamBevelXZ.y, 0.0)).xyz;
+        normal = normalize(normal + seamNormalOffset);`
       )
       .replace(
         '#include <aomap_fragment>',
         `#include <aomap_fragment>
+        reflectedLight.indirectDiffuse *= (1.0 - seamCrease * ${MAT_PANEL_CONFIG.creaseIndirectAo.toFixed(2)});
         if (uFloorAoEnabled > 0.5) {
           float floorOcc = 0.0;
           for (int i = 0; i < ${FLOOR_CONTACT_COUNT}; i++) {
@@ -326,13 +643,19 @@ export function setupStudioLighting(
               float dist2 = dot(d, d);
               float prox = exp(-dist2 / max(0.0025, r * r * 1.45));
               float hFade = 1.0 - smoothstep(0.02, 0.42, h);
-              floorOcc += prox * hFade * 0.42;
+              floorOcc += prox * hFade * 0.44;
             }
           }
-          float floorAo = clamp(1.0 - floorOcc * 0.68, 0.46, 1.0);
+          float floorAo = clamp(1.0 - floorOcc * 0.70, 0.44, 1.0);
           reflectedLight.indirectDiffuse *= floorAo;
-          reflectedLight.directDiffuse *= mix(1.0, floorAo, 0.35);
+          reflectedLight.directDiffuse *= mix(1.0, floorAo, 0.36);
         }`
+      )
+      .replace(
+        '#include <dithering_fragment>',
+        `#include <dithering_fragment>
+        float edgeFade = smoothstep(5.0, 9.6, length(vFloorWorldPos.xz));
+        gl_FragColor.rgb = mix(gl_FragColor.rgb, uFloorHorizonColor, edgeFade);`
       );
   };
 
@@ -343,12 +666,22 @@ export function setupStudioLighting(
 
   const applyMatTheme = (theme: Grapple3DConfig['theme']) => {
     const nextSurf = THEME_SURFACES[theme];
+    const nextDome = getDomePalette(theme);
+    domeMat.uniforms.uBottom.value.copy(nextDome.bottom);
+    domeMat.uniforms.uHorizon.value.copy(nextDome.horizon);
+    domeMat.uniforms.uZenith.value.copy(nextDome.zenith);
+    uFloorThemeDark.value = theme === 'dark' ? 1.0 : 0.0;
+    uFloorHorizonColor.value.copy(nextDome.horizon);
     if (sharedTex) {
       matMaterial.color.set('#ffffff');
       matMaterial.map = theme === 'dark' ? sharedTex.tatamiDark : sharedTex.tatamiLight;
+      matMaterial.bumpMap = sharedTex.matVinylBump;
+      matMaterial.roughnessMap = sharedTex.matVinylRough;
     } else {
       matMaterial.color.set(nextSurf.matBase);
       matMaterial.map = null;
+      matMaterial.bumpMap = null;
+      matMaterial.roughnessMap = null;
     }
     matMaterial.needsUpdate = true;
   };
@@ -360,12 +693,17 @@ export function setupStudioLighting(
     },
     setTextures(textures: SharedTexturePack) {
       sharedTex = textures;
+      uFloorLogoTex.value = textures.matLogo;
+      uFloorLogoAspect.value = textures.matLogoAspect;
+      uFloorEmblemTex.value = textures.matEmblem;
+      uFloorLogoEnabled.value = 1.0;
       applyMatTheme(lastTheme);
     },
     updateConfig(next: Grapple3DConfig) {
       const nextSurf = THEME_SURFACES[next.theme];
       scene.environmentIntensity = next.envIntensity;
       scene.background = new THREE.Color(nextSurf.bg);
+      if (scene.fog instanceof THREE.Fog) scene.fog.color.set(nextSurf.bg);
       keyLight.intensity = next.keyIntensity;
       rimLight.intensity = next.rimIntensity;
       uFloorAoEnabled.value = next.contactAo ? 1.0 : 0.0;
@@ -387,10 +725,16 @@ export function setupStudioLighting(
     },
     updateFrameContact(frame: DecodedFrame | null, center?: THREE.Vector3) {
       if (center) {
+        uFloorFocusCenter.value.set(center.x, center.z);
         keyLight.target.position.set(center.x, 0, center.z);
-        keyLight.position.set(center.x + 2.4, 5.2, center.z + 2.8);
+        keyLight.position.set(center.x + 2.5, 3.8, center.z + 3.1);
+        keyLight.target.updateMatrixWorld();
+        rimLight.target.position.set(center.x, Math.max(0.32, center.y * 0.65), center.z);
+        rimLight.position.set(center.x - 2.6, 2.15, center.z - 3.2);
+        rimLight.target.updateMatrixWorld();
       }
       if (!frame) {
+        if (!center) uFloorFocusCenter.value.set(0, 0);
         floorContacts[0].set(0.13, 0.03, 0.02, 0.12);
         floorContacts[1].set(-0.13, 0.03, 0.02, 0.12);
         for (let i = 2; i < FLOOR_CONTACT_COUNT; i++) floorContacts[i].set(0, 5, 0, 0.01);
@@ -414,15 +758,19 @@ export function setupStudioLighting(
       }
     },
     dispose() {
-      scene.remove(hemi, keyLight, keyLight.target, rimLight, matMesh);
+      scene.remove(domeMesh, hemi, keyLight, keyLight.target, fillLight, rimLight, rimLight.target, matMesh);
       if (keyLight.shadow.map) {
         keyLight.shadow.map.dispose();
         keyLight.shadow.map = null;
       }
       scene.environment = null;
+      scene.fog = null;
+      domeGeo.dispose();
+      domeMat.dispose();
       envRig.dispose();
       matGeo.dispose();
       matMaterial.dispose();
+      emptyLogoTex.dispose();
     },
   };
 }
@@ -430,6 +778,8 @@ export function setupStudioLighting(
 interface UniformBag {
   uKitMode: { value: number };
   uContactAo: { value: number };
+  uLimbScale: { value: number };
+  uRimIntensity: { value: number };
   uSkinColor: { value: THREE.Color };
   uSleeveColor: { value: THREE.Color };
   uSpatsColor: { value: THREE.Color };
@@ -455,11 +805,13 @@ function injectSkinnedAthleteShader(
   slot: MaterialSlotName,
   sharedUniforms: UniformBag
 ): void {
-  const cacheKey = `gl-v91-skinned-${slot}`;
+  const cacheKey = slot === 'mat_head' ? 'gl-v104-skinned-mat_head-mannequin' : `gl-v103-skinned-${slot}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uKitMode = sharedUniforms.uKitMode;
     shader.uniforms.uContactAo = sharedUniforms.uContactAo;
+    shader.uniforms.uLimbScale = sharedUniforms.uLimbScale;
+    shader.uniforms.uRimIntensity = sharedUniforms.uRimIntensity;
     shader.uniforms.uSkinColor = sharedUniforms.uSkinColor;
     shader.uniforms.uSleeveColor = sharedUniforms.uSleeveColor;
     shader.uniforms.uSpatsColor = sharedUniforms.uSpatsColor;
@@ -477,7 +829,9 @@ function injectSkinnedAthleteShader(
       .replace(
         '#include <common>',
         `#include <common>
+        uniform float uLimbScale;
         varying vec3 vBindPos;
+        varying vec3 vBindNorm;
         varying vec3 vWorldPosAO;
         varying vec3 vWorldNormAO;`
       )
@@ -489,7 +843,8 @@ function injectSkinnedAthleteShader(
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        vBindPos = position;`
+        vBindPos = position;
+        vBindNorm = normalize(normal);`
       )
       .replace(
         '#include <project_vertex>',
@@ -499,10 +854,13 @@ function injectSkinnedAthleteShader(
 
     const commonFrag = `#include <common>
       varying vec3 vBindPos;
+      varying vec3 vBindNorm;
       varying vec3 vWorldPosAO;
       varying vec3 vWorldNormAO;
       uniform float uKitMode;
       uniform float uContactAo;
+      uniform float uLimbScale;
+      uniform float uRimIntensity;
       uniform vec3 uSkinColor;
       uniform vec3 uSleeveColor;
       uniform vec3 uSpatsColor;
@@ -525,112 +883,518 @@ function injectSkinnedAthleteShader(
         vec3 toCap = closest - p;
         float d = length(toCap);
         float surfDist = max(0.0, d - rad);
-        if (surfDist >= 0.16) return 0.0;
-        float facing = d > 1e-4 ? clamp(dot(n, toCap / d) * 0.65 + 0.35, 0.0, 1.0) : 0.7;
-        float att = 1.0 - smoothstep(0.0, 0.16, surfDist);
-        return att * att * facing * strength;
+        if (surfDist >= 0.175) return 0.0;
+        float facing = d > 1e-4 ? clamp(dot(n, toCap / d) * 0.54 + 0.46, 0.0, 1.0) : 0.90;
+        // Sharpened two-scale contact falloff: deep compressed crevice (<0.058m) + crisp proximity (<0.175m)
+        float contact = 1.0 - smoothstep(0.0, 0.058, surfDist);
+        float nearProx = 1.0 - smoothstep(0.0, 0.175, surfDist);
+        return (contact * contact * 0.96 + nearProx * nearProx * 0.42) * facing * strength;
       }
 
       float computeDualCapsuleAo(vec3 p, vec3 n, vec3 bp) {
         float occ = 0.0;
         for (int i = 0; i < ${OPP_CAP_COUNT}; i++) {
-          occ += evalCapOcc(p, n, uOppA[i], uOppB[i], uOppR[i], 0.44);
+          occ += evalCapOcc(p, n, uOppA[i], uOppB[i], uOppR[i], 0.96);
         }
         float isArmExt = smoothstep(0.22, 0.26, abs(bp.x)) * smoothstep(0.70, 0.85, bp.y);
         float isLegExt = smoothstep(0.62, 0.52, bp.y);
         float extMask = max(isArmExt, isLegExt);
         if (extMask > 0.01) {
-          occ += evalCapOcc(p, n, uSelfA[0], uSelfB[0], uSelfR[0], 0.34 * extMask);
-          occ += evalCapOcc(p, n, uSelfA[1], uSelfB[1], uSelfR[1], 0.30 * extMask);
+          occ += evalCapOcc(p, n, uSelfA[0], uSelfB[0], uSelfR[0], 0.50 * extMask);
+          occ += evalCapOcc(p, n, uSelfA[1], uSelfB[1], uSelfR[1], 0.42 * extMask);
         }
         float gProx = 1.0 - smoothstep(0.0, 0.24, p.y);
         float downFace = clamp(-n.y * 0.75 + 0.25, 0.0, 1.0);
-        occ += gProx * downFace * 0.34;
-        return clamp(1.0 - occ * 0.78, 0.38, 1.0);
+        occ += gProx * downFace * 0.40;
+        return clamp(1.0 - occ * 0.95, 0.14, 1.0);
       }`;
 
     let colorChunk = '#include <color_fragment>';
+    let roughnessChunk = '#include <roughnessmap_fragment>';
 
-    if (slot === 'mat_arm_lower') {
+    if (slot === 'mat_head') {
+      colorChunk = `#include <color_fragment>
+        // Sculpted athletic mannequin head planes (zero painted eyes/brows/hair; unified warm skin across head, neck & body)
+        vec3 bnHead = normalize(vBindNorm);
+        float hx = abs(vBindPos.x);
+        float hy = vBindPos.y;
+        float hz = vBindPos.z;
+        float isFrontFace = smoothstep(0.025, 0.082, hz);
+
+        // 1. Sculpted nose bridge crest, side walls & sub-nasal shadow for instant orientation clarity
+        float noseBridge = exp(-0.5 * pow(hx / 0.0085, 2.0))
+                         * smoothstep(1.666, 1.678, hy) * smoothstep(1.720, 1.702, hy)
+                         * smoothstep(0.100, 0.118, hz);
+        float noseSide = exp(-0.5 * pow((hx - 0.0155) / 0.0075, 2.0))
+                       * smoothstep(1.664, 1.676, hy) * smoothstep(1.716, 1.702, hy)
+                       * smoothstep(0.088, 0.106, hz)
+                       * smoothstep(0.20, 0.72, abs(bnHead.x));
+        float underNose = exp(-0.5 * pow(hx / 0.016, 2.0))
+                        * exp(-0.5 * pow((hy - 1.660) / 0.0075, 2.0))
+                        * smoothstep(0.094, 0.112, hz)
+                        * smoothstep(0.08, -0.52, bnHead.y);
+
+        // 2. Crisp supraorbital brow ridge & clean architectural orbital hollows (no painted eyes/brows)
+        float browRidge = exp(-0.5 * pow((hy - 1.729) / 0.0075, 2.0))
+                        * smoothstep(0.058, 0.040, hx) * smoothstep(0.002, 0.012, hx)
+                        * smoothstep(0.086, 0.106, hz)
+                        * smoothstep(-0.08, 0.45, bnHead.y);
+        float orbitalHollow = exp(-0.5 * pow((hx - 0.029) / 0.0155, 2.0))
+                            * exp(-0.5 * pow((hy - 1.707) / 0.0115, 2.0))
+                            * smoothstep(0.082, 0.102, hz)
+                            * (0.48 + 0.52 * smoothstep(0.28, -0.42, bnHead.y));
+        float glabellaDip = exp(-0.5 * pow(hx / 0.011, 2.0))
+                          * exp(-0.5 * pow((hy - 1.710) / 0.009, 2.0))
+                          * smoothstep(0.095, 0.110, hz);
+
+        // 3. Zygomatic cheekbone planes, soft cheek hollow & sculpted chin/jawline contour
+        float cheekPlane = exp(-0.5 * pow((hx - 0.049) / 0.015, 2.0))
+                         * exp(-0.5 * pow((hy - 1.686) / 0.013, 2.0))
+                         * smoothstep(0.032, 0.072, hz)
+                         * smoothstep(-0.05, 0.45, bnHead.y);
+        float cheekHollow = exp(-0.5 * pow((hx - 0.048) / 0.015, 2.0))
+                          * exp(-0.5 * pow((hy - 1.656) / 0.014, 2.0))
+                          * smoothstep(0.020, 0.064, hz);
+        float templePlane = exp(-0.5 * pow((hx - 0.062) / 0.013, 2.0))
+                          * exp(-0.5 * pow((hy - 1.740) / 0.024, 2.0))
+                          * smoothstep(0.018, 0.062, hz);
+        float chinPlane = exp(-0.5 * pow(hx / 0.020, 2.0))
+                        * exp(-0.5 * pow((hy - 1.627) / 0.011, 2.0))
+                        * smoothstep(0.078, 0.096, hz);
+        float chinFold = exp(-0.5 * pow(hx / 0.022, 2.0))
+                       * exp(-0.5 * pow((hy - 1.638) / 0.0055, 2.0))
+                       * smoothstep(0.086, 0.102, hz)
+                       * smoothstep(0.15, -0.35, bnHead.y);
+        float jawEdge = exp(-0.5 * pow((hy - (1.628 + (hx - 0.020) * 0.48)) / 0.009, 2.0))
+                      * smoothstep(0.020, 0.056, hx) * smoothstep(0.074, 0.058, hx)
+                      * smoothstep(0.000, 0.048, hz);
+
+        // 4. Clean simplified ear contour + recessed concha & post-auricular cavity
+        float earZone = smoothstep(0.060, 0.068, hx)
+                      * smoothstep(1.650, 1.670, hy)
+                      * smoothstep(1.730, 1.708, hy)
+                      * smoothstep(-0.036, -0.016, hz)
+                      * smoothstep(0.024, 0.006, hz);
+        float earConcha = earZone * smoothstep(0.28, 0.90, abs(bnHead.x)) * (1.0 - smoothstep(0.072, 0.078, hx));
+        float earBackCavity = smoothstep(0.056, 0.066, hx)
+                            * smoothstep(1.654, 1.674, hy) * smoothstep(1.724, 1.706, hy)
+                            * exp(-0.5 * pow((hz + 0.026) / 0.010, 2.0))
+                            * smoothstep(0.10, -0.45, bnHead.z);
+        float earHelix = earZone * smoothstep(0.071, 0.077, hx);
+
+        // 5. Smooth sub-jawline & chin-to-neck transition matching mat_skin upperNeckJawShadow seamlessly
+        float subJaw = smoothstep(1.656, 1.610, hy)
+                     * smoothstep(0.16, -0.58, bnHead.y)
+                     * smoothstep(-0.028, 0.036, hz);
+
+        float headCrest = clamp(
+          noseBridge * 0.058 + browRidge * 0.042 + cheekPlane * 0.038 + chinPlane * 0.036 + jawEdge * 0.028 + earHelix * 0.032,
+          0.0,
+          0.085
+        );
+        float headCavity = clamp(
+          orbitalHollow * 0.165 + glabellaDip * 0.065 + noseSide * 0.075 + underNose * 0.140
+          + cheekHollow * 0.068 + templePlane * 0.045 + chinFold * 0.085
+          + earConcha * 0.175 + earBackCavity * 0.145 + subJaw * 0.165,
+          0.0,
+          0.24
+        );
+
+        vec3 headTone = diffuseColor.rgb * (1.0 + headCrest);
+        headTone *= mix(vec3(1.0), vec3(0.82, 0.75, 0.71), headCavity);
+        float headWarm = clamp(earHelix * 0.14 + noseBridge * 0.08 + isFrontFace * 0.03, 0.0, 0.16);
+        diffuseColor.rgb = mix(headTone, headTone * vec3(1.04, 0.90, 0.85), headWarm);`;
+
+      roughnessChunk = `#include <roughnessmap_fragment>
+        float rhx = abs(vBindPos.x);
+        float rhy = vBindPos.y;
+        float rhz = vBindPos.z;
+        float headPlaneSpec = exp(-0.5 * pow(rhx / 0.010, 2.0)) * smoothstep(1.666, 1.678, rhy) * smoothstep(1.720, 1.702, rhy) * smoothstep(0.098, 0.116, rhz)
+                            + exp(-0.5 * pow((rhy - 1.729) / 0.008, 2.0)) * smoothstep(0.056, 0.038, rhx) * smoothstep(0.086, 0.106, rhz) * 0.75
+                            + exp(-0.5 * pow((rhx - 0.049) / 0.015, 2.0)) * exp(-0.5 * pow((rhy - 1.686) / 0.013, 2.0)) * smoothstep(0.032, 0.072, rhz) * 0.65;
+        float headCavityRough = exp(-0.5 * pow((rhx - 0.029) / 0.016, 2.0)) * exp(-0.5 * pow((rhy - 1.707) / 0.012, 2.0)) * smoothstep(0.082, 0.102, rhz)
+                              + smoothstep(1.656, 1.610, rhy) * smoothstep(0.16, -0.58, normalize(vBindNorm).y) * smoothstep(-0.028, 0.036, rhz);
+        // Unified skin roughness envelope (0.50–0.62) matching neck & body seamlessly
+        roughnessFactor = clamp(roughnessFactor - clamp(headPlaneSpec, 0.0, 1.0) * 0.042 + clamp(headCavityRough, 0.0, 1.0) * 0.042, 0.50, 0.62);`;
+    } else if (slot === 'mat_arm_lower') {
       colorChunk = `#include <color_fragment>
         if (uKitMode > 0.5 && uKitMode < 1.5) {
           diffuseColor.rgb = uSleeveColor;
-          float wristCuff = smoothstep(1.005, 0.990, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, wristCuff * 0.80);
+          // Forearm anatomical compression seam & subtle elbow flex crease darkening
+          float armSeam = exp(-0.5 * pow((vBindPos.z + 0.015) / 0.004, 2.0)) * smoothstep(1.00, 1.03, vBindPos.y);
+          float elbowFold = exp(-0.5 * pow((vBindPos.y - 1.24) / 0.045, 2.0)) * (0.5 + 0.5 * sin(vBindPos.y * 260.0));
+          diffuseColor.rgb *= (1.0 - armSeam * 0.14 - elbowFold * 0.06);
+          // Crisp wrist cuff ribbing, accent ring & double-needle hem stitch
+          float cuffStripe = smoothstep(1.030, 1.034, vBindPos.y) * smoothstep(1.044, 1.040, vBindPos.y);
+          float wristCuff = smoothstep(1.012, 0.996, vBindPos.y);
+          float cuffRib = 0.94 + 0.06 * sin(atan(vBindPos.z, abs(vBindPos.x) - 0.30 + 1e-4) * 32.0);
+          float cuffStitch = exp(-0.5 * pow((vBindPos.y - 1.014) / 0.0025, 2.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, cuffStripe * 0.85);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * cuffRib, wristCuff * 0.84);
+          diffuseColor.rgb *= (1.0 - cuffStitch * 0.24);
         } else {
-          diffuseColor.rgb = uSkinColor;
+          // Realistic athletic upper-arm & forearm muscle/tendon tonal sculpting
+          float isCleanFull = step(1.5, uKitMode);
+          float armSkinGrain = sin(vBindPos.y * 92.0 + abs(vBindPos.x) * 46.0) * sin(vBindPos.z * 85.0);
+          float bicepsSulcus = exp(-0.5 * pow((vBindPos.z + 0.002) / 0.0085, 2.0))
+                             * smoothstep(1.19, 1.25, vBindPos.y) * smoothstep(1.34, 1.28, vBindPos.y);
+          float brachioRidge = exp(-0.5 * pow((vBindPos.z - 0.018) / 0.016, 2.0))
+                             * smoothstep(1.03, 1.13, vBindPos.y) * smoothstep(1.23, 1.16, vBindPos.y);
+          float forearmSulcus = exp(-0.5 * pow((vBindPos.z - 0.004) / 0.009, 2.0))
+                              * smoothstep(1.01, 1.09, vBindPos.y) * smoothstep(1.21, 1.14, vBindPos.y);
+          float wristTendons = exp(-0.5 * pow((vBindPos.y - 1.01) / 0.042, 2.0))
+                             * pow(0.5 + 0.5 * sin((vBindPos.z - 0.008) * 260.0), 3.0);
+          float elbowCrease = exp(-0.5 * pow((vBindPos.y - 1.206) / 0.012, 2.0)) * smoothstep(0.005, 0.032, vBindPos.z);
+          float elbowBone = exp(-0.5 * pow((vBindPos.y - 1.205) / 0.032, 2.0)) * smoothstep(-0.004, -0.034, vBindPos.z);
+          float wristWarm = exp(-0.5 * pow((vBindPos.y - 0.968) / 0.035, 2.0)) * smoothstep(0.972, 1.005, vBindPos.y);
+
+          vec3 skinTone = diffuseColor.rgb * (0.988 + 0.014 * armSkinGrain);
+          skinTone *= (1.0 - bicepsSulcus * 0.075 - forearmSulcus * 0.060 - elbowCrease * 0.15 + brachioRidge * 0.035 + wristTendons * 0.025);
+          skinTone = mix(skinTone, skinTone * vec3(1.05, 0.88, 0.82), clamp(elbowBone * 0.28 + wristWarm * 0.10 + isCleanFull * 0.02, 0.0, 0.30));
+          diffuseColor.rgb = skinTone;
+        }`;
+      roughnessChunk = `#include <roughnessmap_fragment>
+        if (uKitMode > 0.5 && uKitMode < 1.5) {
+          float armPrint = smoothstep(1.030, 1.034, vBindPos.y) * smoothstep(1.044, 1.040, vBindPos.y);
+          roughnessFactor = mix(clamp(roughnessFactor, 0.82, 0.92), 0.76, armPrint * 0.8);
+        } else {
+          float armHighlight = exp(-0.5 * pow((vBindPos.z - 0.018) / 0.016, 2.0)) * smoothstep(1.03, 1.13, vBindPos.y) * smoothstep(1.23, 1.16, vBindPos.y)
+                             + exp(-0.5 * pow((vBindPos.y - 1.205) / 0.028, 2.0)) * smoothstep(-0.005, -0.030, vBindPos.z);
+          float elbowCreaseR = exp(-0.5 * pow((vBindPos.y - 1.206) / 0.012, 2.0)) * smoothstep(0.005, 0.032, vBindPos.z);
+          roughnessFactor = clamp(roughnessFactor - clamp(armHighlight, 0.0, 1.0) * 0.045 + elbowCreaseR * 0.045, 0.50, 0.62);
         }`;
     } else if (slot === 'mat_leg_lower') {
       colorChunk = `#include <color_fragment>
         if (uKitMode > 0.5 && uKitMode < 1.5) {
           diffuseColor.rgb = uSpatsColor;
-          float legStr = smoothstep(0.156, 0.166, abs(vBindPos.x)) * smoothstep(0.10, 0.15, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, legStr * 0.65);
-          float ankleCuff = smoothstep(0.130, 0.112, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, ankleCuff * 0.72);
+          // Knee articulation panel seam & subtle calf compression gradient
+          float kneeRing = exp(-0.5 * pow((abs(vBindPos.y - 0.50) - 0.055) / 0.0035, 2.0));
+          float calfGrad = smoothstep(0.14, 0.46, vBindPos.y);
+          diffuseColor.rgb *= (0.90 + 0.10 * calfGrad);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, kneeRing * 0.42);
+          // Outer leg double stripe aligned continuously with shorts outer side vent
+          float legOuter = smoothstep(0.163, 0.168, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legPanel = smoothstep(0.158, 0.163, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legPin = smoothstep(0.154, 0.156, abs(vBindPos.x)) * smoothstep(0.160, 0.158, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legSideMask = smoothstep(0.050, 0.024, abs(vBindPos.z));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, legPanel * legSideMask * 0.48);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, legOuter * legSideMask * 0.78);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, legPin * legSideMask * 0.76);
+          // Ankle cuff hem & stitch
+          float ankleCuff = smoothstep(0.134, 0.114, vBindPos.y);
+          float ankleStitch = exp(-0.5 * pow((vBindPos.y - 0.135) / 0.0028, 2.0));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, ankleCuff * 0.82);
+          diffuseColor.rgb *= (1.0 - ankleStitch * 0.24);
         } else {
-          diffuseColor.rgb = uSkinColor;
+          // Realistic athletic thigh, knee, shin & calf anatomical sculpting
+          float legXRel = abs(vBindPos.x) - 0.122;
+          float legSkinGrain = sin(vBindPos.y * 78.0 + abs(vBindPos.x) * 48.0) * sin(vBindPos.z * 74.0);
+          float quadSweep = smoothstep(0.51, 0.63, vBindPos.y) * smoothstep(-0.01, 0.05, vBindPos.z);
+          float itbGroove = exp(-0.5 * pow((legXRel - 0.044) / 0.011, 2.0)) * smoothstep(0.50, 0.64, vBindPos.y);
+          float patella = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.032, 2.0)) * smoothstep(0.018, 0.052, vBindPos.z);
+          float patellaSides = exp(-0.5 * pow((abs(legXRel) - 0.026) / 0.010, 2.0)) * exp(-0.5 * pow((vBindPos.y - 0.492) / 0.026, 2.0)) * smoothstep(0.010, 0.042, vBindPos.z);
+          float kneeCrease = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.008, -0.044, vBindPos.z);
+          float tibialCrest = exp(-0.5 * pow(legXRel / 0.016, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, vBindPos.z);
+          float peronealGroove = exp(-0.5 * pow((legXRel - 0.032) / 0.010, 2.0)) * smoothstep(0.15, 0.24, vBindPos.y) * smoothstep(0.46, 0.38, vBindPos.y);
+          float calfBelly = exp(-0.5 * pow((vBindPos.y - 0.345) / 0.075, 2.0)) * smoothstep(-0.005, -0.042, vBindPos.z);
+          float achillesGroove = exp(-0.5 * pow((abs(legXRel) - 0.020) / 0.008, 2.0)) * smoothstep(0.118, 0.165, vBindPos.y) * smoothstep(0.28, 0.20, vBindPos.y) * smoothstep(-0.01, -0.042, vBindPos.z);
+
+          vec3 legTone = diffuseColor.rgb * (0.988 + 0.014 * legSkinGrain);
+          legTone *= (1.0 + quadSweep * 0.030 - itbGroove * 0.065 - kneeCrease * 0.155 - patellaSides * 0.055 + tibialCrest * 0.045 - peronealGroove * 0.055 + calfBelly * 0.025 - achillesGroove * 0.070);
+          legTone = mix(legTone, legTone * vec3(1.05, 0.88, 0.82), clamp(patella * 0.26 + calfBelly * 0.06, 0.0, 0.28));
+          diffuseColor.rgb = legTone;
         }`;
+      roughnessChunk = `#include <roughnessmap_fragment>
+        if (uKitMode > 0.5 && uKitMode < 1.5) {
+          float legPrint = smoothstep(0.163, 0.168, abs(vBindPos.x)) * smoothstep(0.050, 0.024, abs(vBindPos.z)) * smoothstep(0.13, 0.17, vBindPos.y);
+          roughnessFactor = mix(clamp(roughnessFactor, 0.82, 0.92), 0.76, legPrint * 0.8);
+        } else {
+          float legXRelR = abs(vBindPos.x) - 0.122;
+          float legRidgeR = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.034, 2.0)) * smoothstep(0.018, 0.050, vBindPos.z)
+                          + exp(-0.5 * pow(legXRelR / 0.018, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, vBindPos.z);
+          float kneeCreaseR = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.008, -0.044, vBindPos.z);
+          roughnessFactor = clamp(roughnessFactor - clamp(legRidgeR, 0.0, 1.0) * 0.045 + kneeCreaseR * 0.045, 0.50, 0.62);
+        }`;
+    } else if (slot === 'mat_skin') {
+      colorChunk = `#include <color_fragment>
+        // 1. Neck sternocleidomastoid (SCM), sub-jawline transition shadow & suprasternal notch (y = 1.54..1.70)
+        float isNeck = smoothstep(1.535, 1.565, vBindPos.y);
+        float scmDist = abs(abs(vBindPos.x) - max(0.0, vBindPos.y - 1.545) * 0.30);
+        float scmRidge = exp(-0.5 * pow(scmDist / 0.007, 2.0)) * smoothstep(0.01, 0.045, vBindPos.z) * isNeck;
+        float sternalNotch = exp(-0.5 * pow(abs(vBindPos.x) / 0.016, 2.0)) * exp(-0.5 * pow((vBindPos.y - 1.568) / 0.018, 2.0)) * smoothstep(0.025, 0.052, vBindPos.z) * isNeck;
+        float upperNeckJawShadow = smoothstep(1.592, 1.638, vBindPos.y) * smoothstep(-0.025, 0.035, vBindPos.z) * isNeck;
+
+        // 2. Hand, wrist, knuckles & finger-joint anatomy (|x| > 0.27, y = 0.80..0.986)
+        float isHandZone = smoothstep(0.26, 0.30, abs(vBindPos.x)) * smoothstep(0.78, 0.81, vBindPos.y) * smoothstep(1.00, 0.97, vBindPos.y);
+        float wristCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.006, 2.0)) * smoothstep(0.065, 0.040, vBindPos.z) * isHandZone;
+        float handTendons = pow(0.5 + 0.5 * sin((vBindPos.z - 0.065) * 260.0), 3.0)
+                          * smoothstep(0.95, 0.92, vBindPos.y) * smoothstep(0.875, 0.895, vBindPos.y)
+                          * smoothstep(0.320, 0.348, abs(vBindPos.x)) * isHandZone;
+        float knuckles = (exp(-0.5 * pow((vBindPos.y - 0.885) / 0.013, 2.0)) * 0.92
+                        + exp(-0.5 * pow((vBindPos.y - 0.844) / 0.010, 2.0)) * 0.72
+                        + exp(-0.5 * pow((vBindPos.y - 0.818) / 0.008, 2.0)) * 0.55) * smoothstep(0.312, 0.344, abs(vBindPos.x)) * isHandZone;
+        float fingerJointCreases = (exp(-0.5 * pow((vBindPos.y - 0.864) / 0.0045, 2.0)) * 0.75
+                                  + exp(-0.5 * pow((vBindPos.y - 0.831) / 0.0040, 2.0)) * 0.68) * isHandZone;
+        float fingerWarmth = smoothstep(0.855, 0.805, vBindPos.y) * isHandZone;
+
+        // 3. Ankle & dorsal foot anatomy (y < 0.12)
+        float isFootZone = smoothstep(0.125, 0.095, vBindPos.y);
+        float ankXRel = abs(abs(vBindPos.x) - 0.130);
+        float malleolus = exp(-0.5 * pow((vBindPos.y - 0.066) / 0.016, 2.0)) * smoothstep(0.016, 0.032, ankXRel) * exp(-0.5 * pow(vBindPos.z / 0.022, 2.0)) * isFootZone;
+        float instepTendons = pow(0.5 + 0.5 * sin((abs(vBindPos.x) - 0.130) * 320.0), 3.0)
+                            * smoothstep(0.01, 0.04, vBindPos.z) * smoothstep(0.12, 0.09, vBindPos.z) * smoothstep(0.018, 0.048, vBindPos.y) * isFootZone;
+        float toeWarm = smoothstep(0.10, 0.16, vBindPos.z) * isFootZone;
+
+        vec3 skinBase = diffuseColor.rgb;
+        skinBase *= (1.0 + scmRidge * 0.032 - sternalNotch * 0.095 - upperNeckJawShadow * 0.12 - wristCrease * 0.105 - fingerJointCreases * 0.10 + handTendons * 0.028 + malleolus * 0.035 + instepTendons * 0.025);
+        float warmAmt = clamp(knuckles * 0.30 + fingerWarmth * 0.16 + malleolus * 0.16 + toeWarm * 0.18 + isNeck * 0.05, 0.0, 0.34);
+        diffuseColor.rgb = mix(skinBase, skinBase * vec3(1.05, 0.87, 0.81), warmAmt);`;
+      roughnessChunk = `#include <roughnessmap_fragment>
+        float rkMalleolus = exp(-0.5 * pow((vBindPos.y - 0.066) / 0.018, 2.0)) * smoothstep(0.015, 0.032, abs(abs(vBindPos.x) - 0.130));
+        float rkKnuckle = exp(-0.5 * pow((vBindPos.y - 0.885) / 0.015, 2.0)) * smoothstep(0.26, 0.31, abs(vBindPos.x));
+        float rkCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.008, 2.0)) * smoothstep(0.26, 0.30, abs(vBindPos.x));
+        roughnessFactor = clamp(roughnessFactor - clamp(rkMalleolus + rkKnuckle, 0.0, 1.0) * 0.045 + rkCrease * 0.045, 0.50, 0.62);`;
+    } else if (slot === 'mat_palm') {
+      colorChunk = `#include <color_fragment>
+        // Natural palmar & inter-phalangeal finger crease shading + subtle warm ochre knuckle/pad flush
+        float palmCrease1 = exp(-0.5 * pow((vBindPos.y - 0.902) / 0.004, 2.0)) * smoothstep(0.055, 0.115, vBindPos.z);
+        float palmCrease2 = exp(-0.5 * pow((vBindPos.z - (0.088 - (vBindPos.y - 0.91) * 0.45)) / 0.004, 2.0)) * smoothstep(0.88, 0.93, vBindPos.y);
+        float fingerFlexCreases = exp(-0.5 * pow((vBindPos.y - 0.864) / 0.0038, 2.0)) * 0.85
+                                + exp(-0.5 * pow((vBindPos.y - 0.832) / 0.0035, 2.0)) * 0.78;
+        float padFlush = smoothstep(0.850, 0.805, vBindPos.y);
+        diffuseColor.rgb *= (1.0 - palmCrease1 * 0.095 - palmCrease2 * 0.085 - fingerFlexCreases * 0.115);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.05, 0.88, 0.83), clamp(padFlush * 0.22, 0.0, 0.26));`;
+    } else if (slot === 'mat_sole') {
+      colorChunk = `#include <color_fragment>
+        // Plantar arch relief & slight heel/ball callous warmth
+        float archLift = exp(-0.5 * pow((vBindPos.z - 0.032) / 0.028, 2.0));
+        float heelBall = smoothstep(-0.005, -0.045, vBindPos.z) + smoothstep(0.075, 0.118, vBindPos.z);
+        diffuseColor.rgb *= (0.94 + 0.08 * archLift);
+        diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.04, 0.93, 0.89), clamp(heelBall * 0.16, 0.0, 0.20));`;
     } else if (slot === 'mat_rashguard') {
       colorChunk = `#include <color_fragment>
         if (uKitMode < 1.5) {
-          float isCollar = smoothstep(1.532, 1.540, vBindPos.y);
+          float isCollar = smoothstep(1.530, 1.538, vBindPos.y);
           float raglanLine = abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168;
           float raglanMask = smoothstep(-0.006, 0.008, raglanLine);
-          float flatlock = exp(-0.5 * pow(raglanLine / 0.0030, 2.0)) * (1.0 - isCollar);
+          float flatlock = exp(-0.5 * pow(raglanLine / 0.0025, 2.0)) * (1.0 - isCollar);
+          // Dashed flatlock thread cadence for authentic athletic coverstitching
+          float stitchDash = 0.68 + 0.32 * smoothstep(-0.2, 0.4, sin(vBindPos.y * 520.0 + abs(vBindPos.x) * 240.0));
+          float seamGroove = exp(-0.5 * pow((abs(raglanLine) - 0.0055) / 0.0022, 2.0)) * (1.0 - isCollar);
 
-          float sideP = smoothstep(0.114, 0.152, abs(vBindPos.x)) * smoothstep(1.40, 1.35, vBindPos.y) * (1.0 - raglanMask);
-          float lowHem = smoothstep(1.052, 1.028, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, clamp(sideP * 0.68 + lowHem * 0.45, 0.0, 0.78));
+          // Subtle vertical tonal sculpting gradient (richer near waist, brighter across chest & delts)
+          float torsoGrad = smoothstep(1.03, 1.44, vBindPos.y);
+          diffuseColor.rgb *= (0.86 + 0.17 * torsoGrad);
 
+          // Subtle compression tension folds hugging waist hem & underarm curves
+          float waistFold = exp(-0.5 * pow((vBindPos.y - 1.11) / 0.072, 2.0))
+                          * sin(vBindPos.y * 115.0 + abs(vBindPos.x) * 26.0);
+          float armFold = exp(-0.5 * pow((abs(vBindPos.x) - 0.16) / 0.045, 2.0))
+                        * exp(-0.5 * pow((vBindPos.y - 1.34) / 0.055, 2.0))
+                        * sin((vBindPos.y - abs(vBindPos.x) * 0.8) * 165.0);
+          diffuseColor.rgb *= (1.0 - clamp(waistFold * 0.022 + armFold * 0.036, -0.018, 0.045));
+
+          // Breathable micro-perforated dark athletic mesh side gussets
+          float sideP = smoothstep(0.110, 0.148, abs(vBindPos.x)) * smoothstep(1.40, 1.34, vBindPos.y) * (1.0 - raglanMask);
+          float meshDot = smoothstep(0.32, 0.68, sin(vBindPos.z * 620.0) * sin(vBindPos.y * 620.0));
+          float lowHem = smoothstep(1.064, 1.032, vBindPos.y);
+          vec3 meshCol = uPanelDark * (0.90 + 0.10 * meshDot);
+          diffuseColor.rgb = mix(diffuseColor.rgb, meshCol, clamp(sideP * 0.78 + lowHem * 0.44, 0.0, 0.82));
+          // Vertical side-panel flatlock piping
+          float sideSeam = exp(-0.5 * pow((abs(vBindPos.x) - 0.118) / 0.0026, 2.0))
+                         * smoothstep(1.36, 1.33, vBindPos.y) * smoothstep(1.03, 1.06, vBindPos.y) * (1.0 - raglanMask);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, sideSeam * 0.34);
+
+          // Crisp back upper-yoke seam & flatlock center spine seam (enhances back/3/4 silhouettes)
+          float isBack = smoothstep(-0.02, -0.07, vBindPos.z);
+          float backYoke = exp(-0.5 * pow((vBindPos.y - 1.448) / 0.0026, 2.0)) * (1.0 - raglanMask) * isBack;
+          float spineSeam = exp(-0.5 * pow(abs(vBindPos.x) / 0.0024, 2.0)) * smoothstep(1.448, 1.42, vBindPos.y) * smoothstep(1.04, 1.08, vBindPos.y) * isBack;
+          diffuseColor.rgb *= (1.0 - backYoke * 0.28 - spineSeam * 0.20);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, (backYoke * 0.16 + spineSeam * 0.12));
+
+          // Ranked-style crisp double chest & back stripe with razor-sharp trim
           float mainBand = smoothstep(1.358, 1.362, vBindPos.y) * smoothstep(1.394, 1.390, vBindPos.y) * (1.0 - raglanMask);
-          float accentBand = smoothstep(1.347, 1.351, vBindPos.y) * smoothstep(1.360, 1.356, vBindPos.y) * (1.0 - raglanMask);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, accentBand * 0.88);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, mainBand * 0.94);
+          float accentBand = smoothstep(1.344, 1.348, vBindPos.y) * smoothstep(1.356, 1.352, vBindPos.y) * (1.0 - raglanMask);
+          float topPin = smoothstep(1.396, 1.399, vBindPos.y) * smoothstep(1.404, 1.401, vBindPos.y) * (1.0 - raglanMask);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, clamp(accentBand * 0.92 + topPin * 0.65, 0.0, 0.92));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, mainBand * 0.95);
 
-          // Perpendicular arm-axis stripe aligned cleanly with short-sleeve hem
+          // Subtle woven fight-wear brand label tab on lower left front hem
+          float hemTag = smoothstep(0.056, 0.060, vBindPos.x) * smoothstep(0.102, 0.098, vBindPos.x)
+                       * smoothstep(1.050, 1.053, vBindPos.y) * smoothstep(1.074, 1.071, vBindPos.y)
+                       * smoothstep(0.04, 0.07, vBindPos.z);
+          float hemTagBorder = hemTag * (1.0 - smoothstep(0.063, 0.065, vBindPos.x) * smoothstep(0.095, 0.093, vBindPos.x) * smoothstep(1.055, 1.057, vBindPos.y) * smoothstep(1.069, 1.067, vBindPos.y));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, hemTag * 0.85);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, hemTagBorder * 0.55);
+
+          // Perpendicular arm-axis double stripe & dark hem cuff aligned cleanly with short-sleeve edge
           vec3 sleeveCol = uSleeveColor;
           float sArm = dot(vec3(abs(vBindPos.x) - 0.168, vBindPos.y - 1.460, vBindPos.z), vec3(0.370, -0.929, 0.0));
           float armBand = smoothstep(0.185, 0.195, abs(vBindPos.x))
                         * smoothstep(0.128, 0.132, sArm)
-                        * smoothstep(0.149, 0.145, sArm);
-          sleeveCol = mix(sleeveCol, uStripeColor, armBand * 0.90);
+                        * smoothstep(0.148, 0.144, sArm);
+          float armPin = smoothstep(0.185, 0.195, abs(vBindPos.x))
+                       * smoothstep(0.118, 0.121, sArm)
+                       * smoothstep(0.126, 0.123, sArm);
+          float sleeveCuffStitch = exp(-0.5 * pow((sArm - 0.153) / 0.0024, 2.0)) * smoothstep(0.185, 0.195, abs(vBindPos.x));
+          sleeveCol = mix(sleeveCol, uAccentColor, armPin * 0.82);
+          sleeveCol = mix(sleeveCol, uStripeColor, armBand * 0.92);
+          sleeveCol *= (1.0 - sleeveCuffStitch * 0.22);
           diffuseColor.rgb = mix(diffuseColor.rgb, sleeveCol, raglanMask);
 
-          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, flatlock * 0.36);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, isCollar);
+          // Raglan groove + dashed flatlock thread highlights
+          diffuseColor.rgb *= (1.0 - seamGroove * 0.18);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, flatlock * stitchDash * 0.44);
+
+          // Ribbed crew-neck collar band + double-needle collar & waist hem stitch seams
+          float collarRib = 0.90 + 0.10 * sin(atan(vBindPos.z, vBindPos.x + 1e-4) * 44.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * collarRib, isCollar);
+          float collarSeam = exp(-0.5 * pow((vBindPos.y - 1.531) / 0.0020, 2.0));
+          float collarSeam2 = exp(-0.5 * pow((vBindPos.y - 1.525) / 0.0014, 2.0));
+          float waistHemSeam = exp(-0.5 * pow((vBindPos.y - 1.036) / 0.0024, 2.0));
+          float waistHemSeam2 = exp(-0.5 * pow((vBindPos.y - 1.043) / 0.0016, 2.0));
+          diffuseColor.rgb *= (1.0 - collarSeam * 0.26 - collarSeam2 * 0.14 - waistHemSeam * 0.20 - waistHemSeam2 * 0.10);
         } else {
-          float isCollarClean = smoothstep(1.532, 1.540, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, isCollarClean);
+          float isCollarClean = smoothstep(1.530, 1.538, vBindPos.y);
+          float collarRibClean = 0.92 + 0.08 * sin(atan(vBindPos.z, vBindPos.x + 1e-4) * 44.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * collarRibClean, isCollarClean);
         }`;
+      roughnessChunk = `#include <roughnessmap_fragment>
+        float rgRaglan = smoothstep(-0.006, 0.008, abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168);
+        float rgSidePanel = smoothstep(0.110, 0.148, abs(vBindPos.x)) * smoothstep(1.40, 1.34, vBindPos.y) * (1.0 - rgRaglan);
+        float rgMainBand = smoothstep(1.358, 1.362, vBindPos.y) * smoothstep(1.394, 1.390, vBindPos.y) * (1.0 - rgRaglan);
+        float rgAccentBand = smoothstep(1.344, 1.348, vBindPos.y) * smoothstep(1.356, 1.352, vBindPos.y) * (1.0 - rgRaglan);
+        float rgArmS = dot(vec3(abs(vBindPos.x) - 0.168, vBindPos.y - 1.460, vBindPos.z), vec3(0.370, -0.929, 0.0));
+        float rgArmBand = rgRaglan * smoothstep(0.185, 0.195, abs(vBindPos.x)) * smoothstep(0.128, 0.132, rgArmS) * smoothstep(0.148, 0.144, rgArmS);
+        float rgPrintMask = clamp(rgMainBand + rgAccentBand + rgArmBand, 0.0, 1.0);
+        // Matte synthetic rashguard fabric (0.82–0.92) clearly contrasts with skin; stripes stay matte-satin
+        float baseR = clamp(mix(roughnessFactor, roughnessFactor + 0.05, rgSidePanel), 0.82, 0.92);
+        roughnessFactor = mix(baseR, 0.78, rgPrintMask * (uKitMode < 1.5 ? 0.75 : 0.0));`;
     } else if (slot === 'mat_shorts') {
       colorChunk = `#include <color_fragment>
         if (uKitMode < 1.5) {
-          float wb = smoothstep(0.990, 0.994, vBindPos.y) * smoothstep(1.020, 1.016, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, wb * 0.78);
-          float fly = smoothstep(0.018, 0.012, abs(vBindPos.x)) * smoothstep(0.055, 0.065, vBindPos.z)
-                    * smoothstep(1.016, 1.000, vBindPos.y) * smoothstep(0.895, 0.910, vBindPos.y);
-          diffuseColor.rgb *= (1.0 - fly * 0.22);
-          float sideStr = smoothstep(0.174, 0.184, abs(vBindPos.x))
-                        * smoothstep(0.935, 0.910, vBindPos.y)
+          // Subtle diagonal ripstop drape folds around hips/groin
+          float hipFold = exp(-0.5 * pow((vBindPos.y - 0.85) / 0.075, 2.0))
+                        * sin((vBindPos.y - abs(vBindPos.x) * 0.6) * 120.0);
+          diffuseColor.rgb *= (1.0 - clamp(hipFold * 0.045, -0.02, 0.06));
+
+          // Inner-thigh 4-way stretch lycra mobility gusset panel
+          float gusset = smoothstep(0.078, 0.056, abs(vBindPos.x)) * smoothstep(0.895, 0.855, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.80, 0.84, 0.90), gusset * 0.75);
+          float gussetSeam = exp(-0.5 * pow((abs(vBindPos.x) - 0.072) / 0.0025, 2.0)) * smoothstep(0.895, 0.865, vBindPos.y);
+          diffuseColor.rgb *= (1.0 - gussetSeam * 0.28);
+
+          // Structured micro-ribbed elastic fight-short waistband + top/bottom binding seams
+          float wb = smoothstep(0.988, 0.992, vBindPos.y) * smoothstep(1.022, 1.018, vBindPos.y);
+          float wbRib = 0.88 + 0.12 * sin(vBindPos.y * 1150.0);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor * wbRib, wb * 0.86);
+          float wbTopSeam = exp(-0.5 * pow((vBindPos.y - 1.018) / 0.0022, 2.0));
+          float wbBotSeam = exp(-0.5 * pow((vBindPos.y - 0.990) / 0.0026, 2.0));
+          diffuseColor.rgb *= (1.0 - wbTopSeam * 0.26 - wbBotSeam * 0.34);
+
+          // Front hook-and-loop velcro closure tab + twin subtle drawstring tips
+          float isFront = smoothstep(0.055, 0.068, vBindPos.z);
+          float velcroTab = smoothstep(0.036, 0.032, abs(vBindPos.x)) * wb * isFront;
+          float velcroOutline = velcroTab * (1.0 - smoothstep(0.029, 0.027, abs(vBindPos.x)) * smoothstep(0.995, 0.997, vBindPos.y) * smoothstep(1.016, 1.014, vBindPos.y));
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, velcroTab * 0.65);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, velcroOutline * 0.32);
+
+          float fly = smoothstep(0.017, 0.011, abs(vBindPos.x)) * isFront
+                    * smoothstep(0.992, 0.980, vBindPos.y) * smoothstep(0.892, 0.908, vBindPos.y);
+          float flyStitch = exp(-0.5 * pow((abs(vBindPos.x) - 0.018) / 0.0018, 2.0)) * isFront
+                          * smoothstep(0.992, 0.980, vBindPos.y) * smoothstep(0.895, 0.910, vBindPos.y);
+          diffuseColor.rgb *= (1.0 - fly * 0.28 - flyStitch * 0.20);
+
+          // Outer thigh competition side panel + split-vent trim & crisp pinstripe
+          float sidePanel = smoothstep(0.162, 0.172, abs(vBindPos.x))
+                          * smoothstep(0.955, 0.930, vBindPos.y)
+                          * smoothstep(0.672, 0.684, vBindPos.y);
+          float sideAccent = smoothstep(0.178, 0.184, abs(vBindPos.x))
+                           * smoothstep(0.935, 0.912, vBindPos.y)
+                           * smoothstep(0.672, 0.684, vBindPos.y);
+          float sidePin = smoothstep(0.166, 0.169, abs(vBindPos.x)) * smoothstep(0.173, 0.170, abs(vBindPos.x))
+                        * smoothstep(0.935, 0.912, vBindPos.y)
                         * smoothstep(0.672, 0.684, vBindPos.y);
-          float hemTrim = smoothstep(0.688, 0.668, vBindPos.y);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, sideStr * 0.76);
-          diffuseColor.rgb *= (1.0 - hemTrim * 0.24);
+          // Split-vent reinforcement bar-tack dot at top of side vent
+          float ventSlit = smoothstep(0.182, 0.188, abs(vBindPos.x)) * smoothstep(0.750, 0.742, vBindPos.y) * smoothstep(0.668, 0.676, vBindPos.y) * exp(-0.5 * pow(vBindPos.z / 0.007, 2.0));
+          float barTack = exp(-0.5 * pow((vBindPos.y - 0.752) / 0.004, 2.0)) * exp(-0.5 * pow(vBindPos.z / 0.009, 2.0)) * smoothstep(0.176, 0.186, abs(vBindPos.x));
+
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, sidePanel * 0.45);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, sideAccent * 0.86);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, clamp(sidePin * 0.72 + barTack * 0.68, 0.0, 0.80));
+          diffuseColor.rgb *= (1.0 - ventSlit * 0.42);
+
+          // Double-stitched tailored leg hem cuff
+          float hemTrim = smoothstep(0.692, 0.668, vBindPos.y);
+          float hemStitch = exp(-0.5 * pow((vBindPos.y - 0.686) / 0.0024, 2.0));
+          float hemStitch2 = exp(-0.5 * pow((vBindPos.y - 0.678) / 0.0018, 2.0));
+          diffuseColor.rgb *= (1.0 - hemTrim * 0.28 - hemStitch * 0.20 - hemStitch2 * 0.12);
+        }`;
+      roughnessChunk = `#include <roughnessmap_fragment>
+        if (uKitMode < 1.5) {
+          float shWb = smoothstep(0.988, 0.992, vBindPos.y) * smoothstep(1.022, 1.018, vBindPos.y);
+          float shSide = smoothstep(0.178, 0.184, abs(vBindPos.x)) * smoothstep(0.935, 0.912, vBindPos.y) * smoothstep(0.672, 0.684, vBindPos.y);
+          float shPrint = clamp(shWb * 0.55 + shSide * 0.75, 0.0, 1.0);
+          roughnessFactor = mix(clamp(roughnessFactor, 0.84, 0.94), 0.80, shPrint);
         }`;
     }
 
+    const isSkinLike =
+      slot === 'mat_head' ||
+      slot === 'mat_skin' ||
+      slot === 'mat_palm' ||
+      slot === 'mat_sole' ||
+      slot === 'mat_arm_lower' ||
+      slot === 'mat_leg_lower';
+
+    const wrapSkinSnippet = isSkinLike
+      ? `
+        // Warm subsurface wrap-scatter along shadow terminator (replaces flat brown emissive fog)
+        vec3 nWrap = normalize(vWorldNormAO);
+        vec3 vWrap = normalize(cameraPosition - vWorldPosAO);
+        vec3 keyDirW = normalize(vec3(2.5, 3.8, 3.1));
+        vec3 rimDirW = normalize(vec3(-2.6, 2.15, -3.2));
+        float skinNDL = dot(nWrap, keyDirW);
+        float wrapMask = smoothstep(-0.55, 0.35, skinNDL) * (1.0 - smoothstep(0.22, 0.88, skinNDL));
+        float skinWeight = ${(slot === 'mat_arm_lower' || slot === 'mat_leg_lower') ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : '1.0'};
+        vec3 sssTint = vec3(0.92, 0.35, 0.19);
+        reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * wrapMask * 0.15 * skinWeight;
+        // Controlled grazing rim edge separation (suppressed on key-lit faces to prevent blown-out thighs/forearms/cheeks)
+        float rimPower = pow(1.0 - max(0.0, dot(nWrap, vWrap)), 3.0);
+        float keyOverlapGuard = 1.0 - smoothstep(0.18, 0.72, max(0.0, skinNDL)) * 0.78;
+        float rimDirMask = (smoothstep(-0.20, 0.65, dot(nWrap, rimDirW)) * 0.75 + 0.25) * keyOverlapGuard;
+        float rimScale = clamp(uRimIntensity / 1.35, 0.0, 1.5);
+        vec3 skinRimCol = mix(diffuseColor.rgb * vec3(0.98, 0.68, 0.52), vec3(0.68, 0.82, 0.98), 0.34);
+        reflectedLight.indirectDiffuse += skinRimCol * rimPower * rimDirMask * 0.13 * rimScale * skinWeight;
+        reflectedLight.indirectDiffuse += (diffuseColor.rgb * 0.45 + vec3(0.22, 0.30, 0.42)) * rimPower * rimDirMask * 0.16 * rimScale * (1.0 - skinWeight);
+      `
+      : `
+        // Crisp cool back-rim edge separation on matte athletic apparel & dark shorts (guarded against key overlap)
+        vec3 nFab = normalize(vWorldNormAO);
+        vec3 vFab = normalize(cameraPosition - vWorldPosAO);
+        vec3 keyDirF = normalize(vec3(2.5, 3.8, 3.1));
+        vec3 rimDirF = normalize(vec3(-2.6, 2.15, -3.2));
+        float fabRim = pow(1.0 - max(0.0, dot(nFab, vFab)), 2.6);
+        float fabKeyGuard = 1.0 - smoothstep(0.25, 0.78, max(0.0, dot(nFab, keyDirF))) * 0.65;
+        float fabRimDir = (smoothstep(-0.20, 0.65, dot(nFab, rimDirF)) * 0.75 + 0.25) * fabKeyGuard;
+        float fabRimScale = clamp(uRimIntensity / 1.35, 0.0, 1.5);
+        reflectedLight.indirectDiffuse += (diffuseColor.rgb * 0.48 + vec3(0.24, 0.34, 0.48)) * fabRim * fabRimDir * 0.18 * fabRimScale;
+      `;
+
     const aoChunk = `#include <aomap_fragment>
+      ${wrapSkinSnippet}
       if (uContactAo > 0.5) {
         float capAo = computeDualCapsuleAo(vWorldPosAO, normalize(vWorldNormAO), vBindPos);
         reflectedLight.indirectDiffuse *= capAo;
-        reflectedLight.indirectSpecular *= mix(1.0, capAo, 0.72);
-        reflectedLight.directDiffuse *= mix(1.0, capAo, 0.34);
+        reflectedLight.indirectSpecular *= mix(1.0, capAo, 0.92);
+        reflectedLight.directDiffuse *= mix(1.0, capAo, 0.72);
+        reflectedLight.directSpecular *= mix(1.0, capAo, 0.82);
       }`;
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', commonFrag)
       .replace('#include <color_fragment>', colorChunk)
+      .replace('#include <roughnessmap_fragment>', roughnessChunk)
       .replace('#include <aomap_fragment>', aoChunk);
   };
 }
@@ -652,8 +1416,6 @@ export function createFighterRig(
 ): FighterRigInstance {
   const pal: PlayerPalette = cfg.players[playerIndex];
   const tex = asset.textures;
-  const faceMap = playerIndex === 0 ? tex.faceP0Albedo : tex.faceP1Albedo;
-  const faceRough = playerIndex === 0 ? tex.faceP0Rough : tex.faceP1Rough;
 
   const oppA = Array.from({ length: OPP_CAP_COUNT }, () => new THREE.Vector3(0, -10, 0));
   const oppB = Array.from({ length: OPP_CAP_COUNT }, () => new THREE.Vector3(0, -10, 0));
@@ -665,6 +1427,8 @@ export function createFighterRig(
   const sharedUniforms: UniformBag = {
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
     uContactAo: { value: cfg.contactAo ? 1.0 : 0.0 },
+    uLimbScale: { value: cfg.limbThicknessScale },
+    uRimIntensity: { value: cfg.rimIntensity },
     uSkinColor: { value: new THREE.Color(pal.skin) },
     uSleeveColor: { value: new THREE.Color(pal.sleeve) },
     uSpatsColor: { value: new THREE.Color(pal.spats) },
@@ -679,84 +1443,112 @@ export function createFighterRig(
     uSelfR: { value: selfR },
   };
 
-  const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial; slot: MaterialSlotName }> = [];
-  const matCache = new Map<MaterialSlotName, THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>();
+  const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial; slot: MaterialSlotName }> = [];
+  const matCache = new Map<MaterialSlotName, THREE.MeshPhysicalMaterial>();
 
   const getMaterial = (slot: MaterialSlotName) => {
     const existing = matCache.get(slot);
     if (existing) return existing;
 
-    let mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial;
+    let mat: THREE.MeshPhysicalMaterial;
     if (slot === 'mat_head') {
+      // Unified warm athletic skin material matching mat_skin for zero seam at neck/collar
       mat = new THREE.MeshPhysicalMaterial({
-        color: new THREE.Color('#ffffff'),
-        map: faceMap,
-        roughnessMap: faceRough,
+        color: new THREE.Color(pal.skin),
         normalMap: tex.skinNormal,
-        normalScale: new THREE.Vector2(0.16, 0.16),
-        roughness: 1.0,
+        normalScale: new THREE.Vector2(0.10, 0.10),
+        roughnessMap: tex.skinRough,
+        roughness: 0.58,
         metalness: 0.0,
-        sheen: 0.14,
-        sheenRoughness: 0.78,
-        sheenColor: new THREE.Color('#d88c6a'),
-        emissive: new THREE.Color('#1a0804'),
-        emissiveIntensity: 0.52,
+        clearcoat: 0.07,
+        clearcoatRoughness: 0.50,
+        sheen: 0.22,
+        sheenRoughness: 0.72,
+        sheenColor: new THREE.Color('#c9724e'),
+        envMapIntensity: 0.24,
         vertexColors: true,
       });
     } else if (slot === 'mat_rashguard') {
       mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.rashguard),
-        normalMap: tex.lycraNormal,
-        normalScale: new THREE.Vector2(0.28, 0.28),
-        roughness: Math.min(0.88, Math.max(0.64, cfg.roughness)),
-        metalness: 0.01,
-        sheen: 0.24,
-        sheenRoughness: 0.68,
-        sheenColor: new THREE.Color(pal.accent),
+        bumpMap: tex.lycraBump,
+        bumpScale: 0.0055,
+        roughnessMap: tex.lycraRough,
+        roughness: Math.min(0.92, Math.max(0.82, cfg.roughness)),
+        metalness: 0.0,
+        clearcoat: 0.0,
+        sheen: 0.45,
+        sheenRoughness: 0.70,
+        sheenColor: new THREE.Color(pal.accent).lerp(new THREE.Color('#dbe8ff'), 0.35),
+        envMapIntensity: 0.32,
         vertexColors: true,
       });
     } else if (slot === 'mat_shorts') {
-      mat = new THREE.MeshStandardMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.shorts),
-        normalMap: tex.ripstopNormal,
-        normalScale: new THREE.Vector2(0.36, 0.36),
-        roughness: Math.min(0.96, Math.max(0.78, cfg.roughness + 0.10)),
+        bumpMap: tex.ripstopBump,
+        bumpScale: 0.0072,
+        roughnessMap: tex.ripstopRough,
+        roughness: Math.min(0.94, Math.max(0.84, cfg.roughness + 0.04)),
         metalness: 0.0,
+        clearcoat: 0.0,
+        sheen: 0.45,
+        sheenRoughness: 0.70,
+        sheenColor: new THREE.Color('#8ba0bd'),
+        envMapIntensity: 0.30,
         vertexColors: true,
       });
     } else if (slot === 'mat_arm_lower' || slot === 'mat_leg_lower' || slot === 'mat_skin') {
       const isFabric = cfg.kitStyle === 'long' && (slot === 'mat_arm_lower' || slot === 'mat_leg_lower');
       mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.skin),
-        normalMap: isFabric ? tex.lycraNormal : tex.skinNormal,
-        normalScale: new THREE.Vector2(0.20, 0.20),
-        roughness: isFabric ? 0.76 : 0.65,
+        normalMap: isFabric ? null : tex.skinNormal,
+        normalScale: new THREE.Vector2(0.24, 0.24),
+        bumpMap: isFabric ? tex.lycraBump : null,
+        bumpScale: isFabric ? 0.0052 : 0.0,
+        roughnessMap: isFabric ? tex.lycraRough : tex.skinRough,
+        roughness: isFabric ? Math.min(0.92, Math.max(0.82, cfg.roughness)) : 0.58,
         metalness: 0.0,
-        sheen: 0.14,
-        sheenRoughness: 0.76,
-        sheenColor: new THREE.Color('#d88c6a'),
-        emissive: new THREE.Color('#1a0804'),
-        emissiveIntensity: isFabric ? 0.0 : 0.48,
+        clearcoat: isFabric ? 0.0 : 0.07,
+        clearcoatRoughness: 0.50,
+        sheen: isFabric ? 0.45 : 0.22,
+        sheenRoughness: isFabric ? 0.70 : 0.72,
+        sheenColor: isFabric
+          ? new THREE.Color(pal.accent).lerp(new THREE.Color('#dbe8ff'), 0.35)
+          : new THREE.Color('#c9724e'),
+        envMapIntensity: isFabric ? 0.32 : 0.24,
         vertexColors: true,
       });
     } else if (slot === 'mat_palm') {
-      mat = new THREE.MeshStandardMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.palm),
         normalMap: tex.skinNormal,
-        normalScale: new THREE.Vector2(0.18, 0.18),
-        roughness: 0.68,
+        normalScale: new THREE.Vector2(0.22, 0.22),
+        roughnessMap: tex.skinRough,
+        roughness: 0.61,
         metalness: 0.0,
-        emissive: new THREE.Color('#1a0905'),
-        emissiveIntensity: 0.44,
+        clearcoat: 0.06,
+        clearcoatRoughness: 0.50,
+        sheen: 0.20,
+        sheenRoughness: 0.74,
+        sheenColor: new THREE.Color('#c4704d'),
+        envMapIntensity: 0.23,
         vertexColors: true,
       });
     } else {
-      mat = new THREE.MeshStandardMaterial({
+      mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.sole),
         normalMap: tex.skinNormal,
-        normalScale: new THREE.Vector2(0.24, 0.24),
-        roughness: 0.80,
+        normalScale: new THREE.Vector2(0.26, 0.26),
+        roughnessMap: tex.skinRough,
+        roughness: 0.62,
         metalness: 0.0,
+        clearcoat: 0.05,
+        clearcoatRoughness: 0.50,
+        sheen: 0.16,
+        sheenRoughness: 0.76,
+        sheenColor: new THREE.Color('#b86847'),
+        envMapIntensity: 0.22,
         vertexColors: true,
       });
     }
@@ -774,7 +1566,7 @@ export function createFighterRig(
   group.traverse((obj) => {
     if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Mesh) {
       obj.castShadow = true;
-      obj.receiveShadow = false;
+      obj.receiveShadow = true;
       obj.frustumCulled = false;
       const origMat = obj.material as THREE.Material | THREE.Material[];
       if (Array.isArray(origMat)) {
@@ -793,6 +1585,8 @@ export function createFighterRig(
       }
     }
   });
+
+  const nailDetails = attachHandFootDetails(bonesByName, pal);
 
   return {
     group,
@@ -831,20 +1625,20 @@ export function createFighterRig(
         const hipMidX = 0.5 * (oppPl.LeftHip.x + oppPl.RightHip.x);
         const hipMidY = 0.5 * (oppPl.LeftHip.y + oppPl.RightHip.y);
         const hipMidZ = 0.5 * (oppPl.LeftHip.z + oppPl.RightHip.z);
-        setCap(0, oppPl.Core, oppPl.Neck, 0.115 * s);
-        setCap(1, oppPl.LeftHip, oppPl.RightHip, 0.105 * s);
-        setCap(2, oppPl.Head, oppPl.Head, 0.095);
-        setCap(3, oppPl.LeftShoulder, oppPl.LeftElbow, 0.056 * s);
-        setCap(4, oppPl.RightShoulder, oppPl.RightElbow, 0.056 * s);
-        setCap(5, oppPl.LeftElbow, oppPl.LeftWrist, 0.044 * s);
-        setCap(6, oppPl.RightElbow, oppPl.RightWrist, 0.044 * s);
-        setCap(7, oppPl.LeftHip, oppPl.LeftKnee, 0.082 * s);
-        setCap(8, oppPl.RightHip, oppPl.RightKnee, 0.082 * s);
-        setCap(9, oppPl.LeftKnee, oppPl.LeftAnkle, 0.054 * s);
-        setCap(10, oppPl.RightKnee, oppPl.RightAnkle, 0.054 * s);
+        setCap(0, oppPl.Core, oppPl.Neck, 0.122 * s);
+        setCap(1, oppPl.LeftHip, oppPl.RightHip, 0.112 * s);
+        setCap(2, oppPl.Head, oppPl.Head, 0.100);
+        setCap(3, oppPl.LeftShoulder, oppPl.LeftElbow, 0.060 * s);
+        setCap(4, oppPl.RightShoulder, oppPl.RightElbow, 0.060 * s);
+        setCap(5, oppPl.LeftElbow, oppPl.LeftWrist, 0.048 * s);
+        setCap(6, oppPl.RightElbow, oppPl.RightWrist, 0.048 * s);
+        setCap(7, oppPl.LeftHip, oppPl.LeftKnee, 0.088 * s);
+        setCap(8, oppPl.RightHip, oppPl.RightKnee, 0.088 * s);
+        setCap(9, oppPl.LeftKnee, oppPl.LeftAnkle, 0.058 * s);
+        setCap(10, oppPl.RightKnee, oppPl.RightAnkle, 0.058 * s);
         oppA[11].set(hipMidX, hipMidY, hipMidZ);
         oppB[11].copy(oppPl.Core);
-        oppR[11] = 0.105 * s;
+        oppR[11] = 0.112 * s;
       }
 
       if (!selfPl) {
@@ -853,10 +1647,10 @@ export function createFighterRig(
       } else {
         selfA[0].copy(selfPl.Core);
         selfB[0].copy(selfPl.Neck);
-        selfR[0] = 0.112 * s;
+        selfR[0] = 0.116 * s;
         selfA[1].copy(selfPl.LeftHip);
         selfB[1].copy(selfPl.RightHip);
-        selfR[1] = 0.102 * s;
+        selfR[1] = 0.106 * s;
       }
     },
     setDebugAxes(visible: boolean) {
@@ -867,27 +1661,43 @@ export function createFighterRig(
       const isLong = nextCfg.kitStyle === 'long';
       sharedUniforms.uKitMode.value = kitModeToFloat(nextCfg.kitStyle);
       sharedUniforms.uContactAo.value = nextCfg.contactAo ? 1.0 : 0.0;
+      sharedUniforms.uLimbScale.value = nextCfg.limbThicknessScale;
+      sharedUniforms.uRimIntensity.value = nextCfg.rimIntensity;
       sharedUniforms.uSkinColor.value.set(np.skin);
       sharedUniforms.uSleeveColor.value.set(np.sleeve);
       sharedUniforms.uSpatsColor.value.set(np.spats);
       sharedUniforms.uPanelDark.value.set(np.panelDark);
       sharedUniforms.uStripeColor.value.set(np.stripe);
       sharedUniforms.uAccentColor.value.set(np.accent);
+      nailDetails.updatePalette(np);
 
       for (const { mat, slot } of createdMaterials) {
         if (slot === 'mat_rashguard') {
           mat.color.set(np.rashguard);
-          mat.roughness = Math.min(0.88, Math.max(0.62, nextCfg.roughness));
+          mat.roughness = Math.min(0.92, Math.max(0.82, nextCfg.roughness));
         } else if (slot === 'mat_shorts') {
           mat.color.set(np.shorts);
-          mat.roughness = Math.min(0.96, Math.max(0.78, nextCfg.roughness + 0.10));
+          mat.roughness = Math.min(0.94, Math.max(0.84, nextCfg.roughness + 0.04));
         } else if (slot === 'mat_arm_lower' || slot === 'mat_leg_lower') {
           mat.color.set(np.skin);
-          mat.normalMap = isLong ? tex.lycraNormal : tex.skinNormal;
-          mat.roughness = isLong ? Math.min(0.88, Math.max(0.64, nextCfg.roughness)) : 0.65;
-          mat.emissiveIntensity = isLong ? 0.0 : 0.48;
+          mat.normalMap = isLong ? null : tex.skinNormal;
+          mat.normalScale.set(0.24, 0.24);
+          mat.bumpMap = isLong ? tex.lycraBump : null;
+          mat.bumpScale = isLong ? 0.0052 : 0.0;
+          mat.roughnessMap = isLong ? tex.lycraRough : tex.skinRough;
+          mat.roughness = isLong ? Math.min(0.92, Math.max(0.82, nextCfg.roughness)) : 0.58;
+          mat.clearcoat = isLong ? 0.0 : 0.07;
+          mat.clearcoatRoughness = 0.50;
+          mat.sheen = isLong ? 0.45 : 0.22;
+          mat.sheenRoughness = isLong ? 0.70 : 0.72;
+          mat.sheenColor.copy(
+            isLong
+              ? new THREE.Color(np.accent).lerp(new THREE.Color('#dbe8ff'), 0.35)
+              : new THREE.Color('#c9724e')
+          );
+          mat.envMapIntensity = isLong ? 0.32 : 0.24;
           mat.needsUpdate = true;
-        } else if (slot === 'mat_skin') {
+        } else if (slot === 'mat_skin' || slot === 'mat_head') {
           mat.color.set(np.skin);
         } else if (slot === 'mat_palm') {
           mat.color.set(np.palm);
@@ -897,6 +1707,7 @@ export function createFighterRig(
       }
     },
     dispose() {
+      nailDetails.dispose();
       for (const { mat } of createdMaterials) mat.dispose();
       for (const a of axesHelpers) {
         a.parent?.remove(a);

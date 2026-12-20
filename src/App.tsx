@@ -15,12 +15,25 @@ import {
   RenderMetrics,
   resolveQualityTier,
 } from './grapple3d';
+import { GL_COLORS, GL_LINK_PATH } from './grapple3d/brandMark';
 import { QaContactSheet } from './components/QaContactSheet';
 
 type TabMode = 'viewer' | 'qa';
 const MAX_VISIBLE_OPTIONS = 250;
 const KIT_CYCLE: KitStyle[] = ['short', 'long', 'clean'];
 const QUALITY_CYCLE: QualityMode[] = ['auto', 'mobile', 'high', 'ultra'];
+
+const KIT_LABELS: Record<KitStyle, string> = {
+  short: 'Short Sleeve',
+  long: 'Long Sleeve',
+  clean: 'Clean',
+};
+
+const KIT_SHORT_LABELS: Record<KitStyle, string> = {
+  short: 'Short',
+  long: 'Long',
+  clean: 'Clean',
+};
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<TabMode>('viewer');
@@ -41,6 +54,7 @@ export const App: React.FC = () => {
   const [metrics, setMetrics] = useState<RenderMetrics>({ fps: 60, calls: 0, triangles: 0, qualityTier: 'AUTO' });
   const [uploadStatus, setUploadStatus] = useState<string>('');
   const [error, setError] = useState<string | null>(null);
+  const [mobileExpanded, setMobileExpanded] = useState(false);
 
   useEffect(() => {
     const onResize = () => setAutoTier(resolveQualityTier('auto').toUpperCase());
@@ -170,145 +184,319 @@ export const App: React.FC = () => {
     }
   };
 
-  const qualityLabel = config.quality === 'auto' ? `AUTO → ${autoTier}` : config.quality.toUpperCase();
+  const qualityLabel = config.quality === 'auto' ? `Auto (${autoTier})` : config.quality.toUpperCase();
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', width: '100%', height: '100%' }}>
-      <header style={{ height: 48, display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '0 16px', background: '#11161d', borderBottom: '1px solid #242d3a', flexShrink: 0 }}>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-          <strong style={{ fontSize: 14, letterSpacing: 0.3 }}>Grappling Lab · Skinned 3D Engine v9.1</strong>
-          <span style={{ fontSize: 11, color: '#8695a8' }}>Baked PBR Textures · Zero-Alloc PBD · Dual Capsule AO · 0 Orphans</span>
+    <div className="gl-shell" data-theme={config.theme}>
+      <header className="gl-header">
+        <div className="gl-brand">
+          <svg
+            className="gl-brand-emblem"
+            viewBox="22 23 56 54"
+            width="28"
+            height="27"
+            aria-hidden="true"
+          >
+            <path d={GL_LINK_PATH} fill={GL_COLORS[config.theme].primary} />
+            <path
+              d={GL_LINK_PATH}
+              fill={GL_COLORS[config.theme].accent}
+              transform="rotate(180 50 50)"
+            />
+          </svg>
+          <span className="gl-brand-wordmark">
+            <span className="gl-brand-primary">Grappling</span>{' '}
+            <span className="gl-brand-accent">Lab</span>
+          </span>
         </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <button style={pillBtn(config.quality === 'ultra')} onClick={cycleQuality}>
-            Quality: {qualityLabel}
+
+        <nav className="gl-segment" aria-label="Workspace view">
+          <button
+            type="button"
+            className={`gl-segment-btn ${tab === 'viewer' ? 'is-active' : ''}`}
+            onClick={() => setTab('viewer')}
+          >
+            Interactive Viewer
           </button>
-          <button style={pillBtn(config.kitStyle === 'short')} onClick={cycleKit}>
-            Kit: {config.kitStyle.toUpperCase()}
+          <button
+            type="button"
+            className={`gl-segment-btn ${tab === 'qa' ? 'is-active' : ''}`}
+            onClick={() => setTab('qa')}
+          >
+            QA Contact Sheet
           </button>
-          <button style={pillBtn(config.theme === 'dark')} onClick={() => setConfig((c) => ({ ...c, theme: c.theme === 'dark' ? 'light' : 'dark' }))}>
-            Theme: {config.theme.toUpperCase()}
+        </nav>
+
+        <div className="gl-header-actions">
+          <button
+            type="button"
+            className="gl-tool-btn"
+            onClick={cycleKit}
+            aria-label={`Kit: ${KIT_LABELS[config.kitStyle]}`}
+          >
+            <span className="gl-tool-btn-lbl">Kit</span>
+            <span className="gl-tool-btn-val gl-desktop-only">{KIT_LABELS[config.kitStyle]}</span>
+            <span className="gl-tool-btn-val gl-mobile-only">{KIT_SHORT_LABELS[config.kitStyle]}</span>
           </button>
-          <button style={pillBtn(tab === 'viewer')} onClick={() => setTab('viewer')}>Interactive Viewer</button>
-          <button style={pillBtn(tab === 'qa')} onClick={() => setTab('qa')}>QA Contact Sheet</button>
+          <button
+            type="button"
+            className="gl-tool-btn"
+            onClick={cycleQuality}
+            aria-label={`Quality: ${qualityLabel}`}
+          >
+            <span className="gl-tool-btn-lbl">Quality</span>
+            <span className="gl-tool-btn-val gl-desktop-only">{qualityLabel}</span>
+            <span className="gl-tool-btn-val gl-mobile-only">
+              {config.quality === 'auto' ? autoTier : config.quality.toUpperCase()}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="gl-tool-btn"
+            onClick={() => setConfig((c) => ({ ...c, theme: c.theme === 'dark' ? 'light' : 'dark' }))}
+            aria-label={`Theme: ${config.theme === 'dark' ? 'Dark' : 'Light'}`}
+          >
+            <span className="gl-tool-btn-lbl">Theme</span>
+            <span className="gl-tool-btn-val">{config.theme === 'dark' ? 'Dark' : 'Light'}</span>
+          </button>
         </div>
       </header>
 
-      <main style={{ flex: 1, minHeight: 0, display: 'flex' }}>
-        {error && <div style={{ padding: 24, color: '#ff8a80' }}>Error: {error}</div>}
-        {!error && (!asset || !activeClip) && <div style={{ padding: 24, color: '#9fb0c3' }}>Loading Grappling Lab v9.1 Skinned 3D engine...</div>}
+      <main className="gl-main">
+        {error && <div className="gl-state-center" style={{ color: '#f87171' }}>Error: {error}</div>}
+        {!error && (!asset || !activeClip) && (
+          <div className="gl-state-center">Loading Grappling Lab 3D Studio...</div>
+        )}
 
         {!error && asset && activeClip && tab === 'viewer' && (
           <>
-            <aside style={{ width: 300, background: '#131820', borderRight: '1px solid #242d3a', padding: 14, display: 'flex', flexDirection: 'column', gap: 11, overflowY: 'auto', flexShrink: 0 }}>
-              <div style={sectionLabel}>TECHNIQUE / CLIP ({filteredClips.length})</div>
-              <input type="text" placeholder="Search position, transition or tag..." value={searchText} onChange={(e) => setSearchText(e.target.value)} style={inputStyle} />
-              <select value={activeClip.id} onChange={(e) => setSelectedId(e.target.value)} style={inputStyle}>
-                {visibleClips.map((c) => (
-                  <option key={c.id} value={c.id}>{c.name} ({c.frames.length}f)</option>
-                ))}
-              </select>
-              {filteredClips.length > MAX_VISIBLE_OPTIONS && (
-                <div style={{ fontSize: 11, color: '#8b9bb0' }}>
-                  Showing first {MAX_VISIBLE_OPTIONS} of {filteredClips.length} — type above to filter.
+            <aside className={`gl-rail ${mobileExpanded ? 'is-mobile-hidden' : ''}`}>
+              <section className="gl-section">
+                <div className="gl-section-head">
+                  <span className="gl-section-title">Technique</span>
+                  <span className="gl-section-meta">{filteredClips.length} clips</span>
                 </div>
-              )}
+                <input
+                  type="text"
+                  className="gl-input"
+                  placeholder="Search position, transition or tag..."
+                  value={searchText}
+                  onChange={(e) => setSearchText(e.target.value)}
+                />
+                <select
+                  className="gl-select"
+                  value={activeClip.id}
+                  onChange={(e) => setSelectedId(e.target.value)}
+                  aria-label="Select technique clip"
+                >
+                  {visibleClips.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name} ({c.frames.length}f)
+                    </option>
+                  ))}
+                </select>
+                {filteredClips.length > MAX_VISIBLE_OPTIONS && (
+                  <div className="gl-section-meta">
+                    Showing first {MAX_VISIBLE_OPTIONS} of {filteredClips.length}
+                  </div>
+                )}
+              </section>
 
               {maxFrame > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12 }}>
-                    <span>Frame {frameFloat.toFixed(2)} / {maxFrame}</span>
-                    <span>{speed}x</span>
+                <section className="gl-section">
+                  <div className="gl-section-head">
+                    <span className="gl-section-title">Playback</span>
+                    <span className="gl-section-meta">
+                      {frameFloat.toFixed(2)} / {maxFrame} · {speed}x
+                    </span>
                   </div>
                   <input
-                    type="range" min={0} max={maxFrame} step={0.02}
+                    type="range"
+                    className="gl-range"
+                    min={0}
+                    max={maxFrame}
+                    step={0.02}
                     value={Math.min(maxFrame, frameFloat)}
-                    onChange={(e) => { setPlaying(false); setFrameFloat(parseFloat(e.target.value)); }}
+                    onChange={(e) => {
+                      setPlaying(false);
+                      setFrameFloat(parseFloat(e.target.value));
+                    }}
+                    aria-label="Timeline scrub"
                   />
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button style={pillBtn(playing, true)} onClick={() => setPlaying((p) => !p)}>{playing ? 'Pause' : 'Play'}</button>
+                  <div className="gl-btn-grid-4">
+                    <button
+                      type="button"
+                      className={`gl-ctrl-btn ${playing ? 'is-active' : ''}`}
+                      onClick={() => setPlaying((p) => !p)}
+                    >
+                      {playing ? 'Pause' : 'Play'}
+                    </button>
                     {[0.25, 0.5, 1.0].map((s) => (
-                      <button key={s} style={pillBtn(speed === s, true)} onClick={() => setSpeed(s)}>{s}x</button>
+                      <button
+                        key={s}
+                        type="button"
+                        className={`gl-ctrl-btn ${speed === s ? 'is-active' : ''}`}
+                        onClick={() => setSpeed(s)}
+                      >
+                        {s}x
+                      </button>
                     ))}
                   </div>
-                </div>
+                </section>
               )}
 
-              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10 }}>
-                <div style={sectionLabel}>CAMERA &amp; CLOSE-UP PRESETS</div>
-                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+              <section className="gl-section">
+                <div className="gl-section-head">
+                  <span className="gl-section-title">Camera</span>
+                  <span className="gl-section-meta">
+                    {cameraMode === 'external' ? 'Orbit' : cameraMode === 'blue' ? 'Blue' : 'Red'}
+                  </span>
+                </div>
+                <div className="gl-btn-grid-3">
                   {(['external', 'blue', 'red'] as CameraMode[]).map((m) => (
-                    <button key={m} style={pillBtn(cameraMode === m, true)} onClick={() => setCameraMode(m)}>{m.toUpperCase()}</button>
+                    <button
+                      key={m}
+                      type="button"
+                      className={`gl-ctrl-btn ${cameraMode === m ? 'is-active' : ''}`}
+                      onClick={() => setCameraMode(m)}
+                    >
+                      {m === 'external' ? 'Orbit' : m === 'blue' ? 'Blue' : 'Red'}
+                    </button>
                   ))}
                 </div>
-                <div style={{ display: 'flex', gap: 5, marginTop: 6 }}>
+                <div className="gl-btn-grid-4">
                   {(['default', 'front', 'side', 'top'] as CameraPreset[]).map((p) => (
-                    <button key={p} style={pillBtn(cameraMode === 'external' && cameraPreset === p, true)} onClick={() => handlePreset(p)}>
-                      {p === 'default' ? 'Reset' : p.toUpperCase()}
+                    <button
+                      key={p}
+                      type="button"
+                      className={`gl-ctrl-btn ${cameraMode === 'external' && cameraPreset === p ? 'is-active' : ''}`}
+                      onClick={() => handlePreset(p)}
+                    >
+                      {p === 'default' ? 'Reset' : p.charAt(0).toUpperCase() + p.slice(1)}
                     </button>
                   ))}
                 </div>
-                <div style={{ display: 'flex', gap: 5, marginTop: 5 }}>
+                <div className="gl-btn-grid-2">
                   {(['head', 'feet'] as CameraPreset[]).map((p) => (
-                    <button key={p} style={pillBtn(cameraMode === 'external' && cameraPreset === p, true)} onClick={() => handlePreset(p)}>
-                      Zoom: {p.toUpperCase()}
+                    <button
+                      key={p}
+                      type="button"
+                      className={`gl-ctrl-btn ${cameraMode === 'external' && cameraPreset === p ? 'is-active' : ''}`}
+                      onClick={() => handlePreset(p)}
+                    >
+                      Zoom: {p === 'head' ? 'Head' : 'Feet'}
                     </button>
                   ))}
                 </div>
-              </div>
+              </section>
 
-              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10 }}>
-                <div style={sectionLabel}>PHYSICS, AO &amp; PARITY</div>
-                <div style={{ display: 'flex', gap: 5, marginTop: 6 }}>
-                  <button style={pillBtn(config.antiClip, true)} onClick={() => setConfig((c) => ({ ...c, antiClip: !c.antiClip }))}>
-                    Anti-Clip: {config.antiClip ? 'ON' : 'OFF'}
+              <section className="gl-section">
+                <div className="gl-section-head">
+                  <span className="gl-section-title">Simulation & View</span>
+                </div>
+                <div className="gl-btn-grid-2">
+                  <button
+                    type="button"
+                    className={`gl-ctrl-btn ${config.antiClip ? 'is-active' : ''}`}
+                    onClick={() => setConfig((c) => ({ ...c, antiClip: !c.antiClip }))}
+                  >
+                    Anti-Clip: {config.antiClip ? 'On' : 'Off'}
                   </button>
-                  <button style={pillBtn(config.contactAo, true)} onClick={() => setConfig((c) => ({ ...c, contactAo: !c.contactAo }))}>
-                    Contact AO: {config.contactAo ? 'ON' : 'OFF'}
+                  <button
+                    type="button"
+                    className={`gl-ctrl-btn ${config.contactAo ? 'is-active' : ''}`}
+                    onClick={() => setConfig((c) => ({ ...c, contactAo: !c.contactAo }))}
+                  >
+                    Contact AO: {config.contactAo ? 'On' : 'Off'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`gl-ctrl-btn ${mirror ? 'is-active' : ''}`}
+                    onClick={() => setMirror((m) => !m)}
+                  >
+                    Mirror: {mirror ? 'On' : 'Off'}
+                  </button>
+                  <button
+                    type="button"
+                    className={`gl-ctrl-btn ${debugAxes ? 'is-active' : ''}`}
+                    onClick={() => setDebugAxes((a) => !a)}
+                  >
+                    Debug Axes: {debugAxes ? 'On' : 'Off'}
                   </button>
                 </div>
-                <div style={{ display: 'flex', gap: 5, marginTop: 5 }}>
-                  <button style={pillBtn(mirror, true)} onClick={() => setMirror((m) => !m)}>
-                    Mirror: {mirror ? 'ON' : 'OFF'}
-                  </button>
-                  <button style={pillBtn(debugAxes, true)} onClick={() => setDebugAxes((a) => !a)}>
-                    Debug Axes: {debugAxes ? 'ON' : 'OFF'}
+              </section>
+
+              <section className="gl-section">
+                <div className="gl-section-head">
+                  <span className="gl-section-title">Studio Tuning</span>
+                  <button type="button" className="gl-link-btn" onClick={resetSliders}>
+                    Reset
                   </button>
                 </div>
-              </div>
 
-              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10, display: 'flex', flexDirection: 'column', gap: 7, fontSize: 12 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <span style={sectionLabel}>LIVE TUNING</span>
-                  <button style={{ ...pillBtn(false), padding: '3px 7px', fontSize: 10 }} onClick={resetSliders}>Reset sliders</button>
+                <label className="gl-slider-group">
+                  <span className="gl-slider-row">
+                    <span>Fabric roughness</span>
+                    <span className="gl-slider-val">{config.roughness.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    className="gl-range"
+                    min={0.60}
+                    max={0.92}
+                    step={0.02}
+                    value={config.roughness}
+                    onChange={(e) => setConfig((c) => ({ ...c, roughness: parseFloat(e.target.value) }))}
+                  />
+                </label>
+
+                <label className="gl-slider-group">
+                  <span className="gl-slider-row">
+                    <span>Rim light</span>
+                    <span className="gl-slider-val">{config.rimIntensity.toFixed(2)}</span>
+                  </span>
+                  <input
+                    type="range"
+                    className="gl-range"
+                    min={0.0}
+                    max={2.0}
+                    step={0.05}
+                    value={config.rimIntensity}
+                    onChange={(e) => setConfig((c) => ({ ...c, rimIntensity: parseFloat(e.target.value) }))}
+                  />
+                </label>
+
+                <label className="gl-slider-group">
+                  <span className="gl-slider-row">
+                    <span>Limb volume</span>
+                    <span className="gl-slider-val">{config.limbThicknessScale.toFixed(2)}x</span>
+                  </span>
+                  <input
+                    type="range"
+                    className="gl-range"
+                    min={0.84}
+                    max={1.08}
+                    step={0.02}
+                    value={config.limbThicknessScale}
+                    onChange={(e) => setConfig((c) => ({ ...c, limbThicknessScale: parseFloat(e.target.value) }))}
+                  />
+                </label>
+              </section>
+
+              <section className="gl-section">
+                <div className="gl-section-head">
+                  <span className="gl-section-title">Import Dataset</span>
+                  <span className="gl-section-meta">.txt / .json</span>
                 </div>
-                <label>
-                  Roughness ({config.roughness.toFixed(2)})
-                  <input type="range" min={0.60} max={0.92} step={0.02} value={config.roughness} onChange={(e) => setConfig((c) => ({ ...c, roughness: parseFloat(e.target.value) }))} style={{ width: '100%' }} />
+                <label className="gl-upload-label">
+                  <span>Load GrappleMap file</span>
+                  <input type="file" accept=".txt,.json" onChange={handleUploadFile} className="gl-upload-input" />
                 </label>
-                <label>
-                  Rim Light ({config.rimIntensity.toFixed(2)})
-                  <input type="range" min={0.0} max={1.6} step={0.05} value={config.rimIntensity} onChange={(e) => setConfig((c) => ({ ...c, rimIntensity: parseFloat(e.target.value) }))} style={{ width: '100%' }} />
-                </label>
-                <label>
-                  Limb Volume ({config.limbThicknessScale.toFixed(2)}x)
-                  <input type="range" min={0.84} max={1.08} step={0.02} value={config.limbThicknessScale} onChange={(e) => setConfig((c) => ({ ...c, limbThicknessScale: parseFloat(e.target.value) }))} style={{ width: '100%' }} />
-                </label>
-              </div>
-
-              <div style={{ borderTop: '1px solid #242d3a', paddingTop: 10 }}>
-                <div style={sectionLabel}>LOAD GRAPPLEMAP.TXT / JSON</div>
-                <input type="file" accept=".txt,.json" onChange={handleUploadFile} style={{ fontSize: 11, color: '#c4d0dd', width: '100%', marginTop: 6 }} />
-                {uploadStatus && <div style={{ fontSize: 11, color: '#9ec5fe', marginTop: 6 }}>{uploadStatus}</div>}
-              </div>
-
-              <div style={{ marginTop: 'auto', fontSize: 10.5, color: '#7d8c9d', borderTop: '1px solid #242d3a', paddingTop: 8, display: 'flex', flexDirection: 'column', gap: 3 }}>
-                <div>{metrics.fps} FPS · {metrics.calls} calls · {metrics.triangles.toLocaleString()} tris · {metrics.qualityTier}</div>
-                <div style={{ color: '#617184' }}>Shortcuts: Space play · ←/→ step · M mirror · R reset</div>
-              </div>
+                {uploadStatus && <div className="gl-section-meta">{uploadStatus}</div>}
+              </section>
             </aside>
 
-            <div style={{ flex: 1, minWidth: 0, height: '100%' }}>
+            <div className={`gl-stage-wrap ${mobileExpanded ? 'is-mobile-expanded' : ''}`}>
               <GrappleStage
                 frames={activeClip.frames}
                 frameIndex={frameFloat}
@@ -324,6 +512,50 @@ export const App: React.FC = () => {
                 preloadedAsset={asset}
                 onMetrics={setMetrics}
               />
+
+              <div className="gl-hud-top-left">
+                <div className="gl-hud-title">{activeClip.name}</div>
+                <div className="gl-hud-sub">
+                  {activeClip.frames.length} {activeClip.frames.length === 1 ? 'frame' : 'frames'}
+                  {' · '}
+                  {KIT_LABELS[config.kitStyle]}
+                  {mirror ? ' · Mirrored' : ''}
+                </div>
+              </div>
+
+              <button
+                type="button"
+                className="gl-mobile-hud-btn gl-mobile-expand-btn"
+                onClick={() => setMobileExpanded((v) => !v)}
+                aria-label={mobileExpanded ? 'Show controls' : 'Expand 3D view'}
+              >
+                {mobileExpanded ? 'Controls' : 'Expand'}
+              </button>
+
+              {maxFrame > 0 && (
+                <button
+                  type="button"
+                  className={`gl-mobile-hud-btn gl-mobile-play-btn ${playing ? 'is-active' : ''}`}
+                  onClick={() => setPlaying((p) => !p)}
+                  aria-label={playing ? 'Pause playback' : 'Play playback'}
+                >
+                  {playing ? 'Pause' : 'Play'}
+                </button>
+              )}
+
+              <div className="gl-hud-bottom-left">
+                Space play · ←/→ step · M mirror · R reset
+              </div>
+
+              <div className="gl-hud-bottom-right">
+                {metrics.fps} FPS
+                <span className="gl-stats-extra">
+                  {' · '}
+                  {metrics.calls} calls · {metrics.triangles.toLocaleString()} tris
+                </span>
+                {' · '}
+                {metrics.qualityTier}
+              </div>
             </div>
           </>
         )}
@@ -335,17 +567,3 @@ export const App: React.FC = () => {
     </div>
   );
 };
-
-const sectionLabel: React.CSSProperties = { fontSize: 11, color: '#8b9bb0', letterSpacing: 0.7, fontWeight: 600 };
-const inputStyle: React.CSSProperties = { width: '100%', padding: '7px 9px', borderRadius: 6, border: '1px solid #2c3645', background: '#0e1116', color: '#f3f5f8', fontSize: 12 };
-const pillBtn = (active: boolean, flex = false): React.CSSProperties => ({
-  flex: flex ? 1 : undefined,
-  padding: '6px 9px',
-  borderRadius: 6,
-  border: active ? '1px solid #3b82f6' : '1px solid #2c3645',
-  background: active ? '#1e3a5f' : '#1a212b',
-  color: active ? '#ffffff' : '#c4d0de',
-  fontSize: 11,
-  fontWeight: 600,
-  cursor: 'pointer',
-});

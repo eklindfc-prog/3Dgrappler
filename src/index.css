@@ -1,7 +1,892 @@
-*, *::before, *::after { box-sizing: border-box; }
-html, body, #root {
-  margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
-  background-color: #0e1116; color: #f3f5f8;
-  font-family: "Plus Jakarta Sans", Inter, system-ui, -apple-system, sans-serif;
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
 }
-button, select, input { font-family: inherit; }
+
+:root {
+  --bg-app: #0f141f;
+  --bg-bar: #11141a;
+  --bg-rail: #111722;
+  --bg-surface: #171f2e;
+  --bg-surface-hover: #1e283b;
+  --bg-input: #0b0f16;
+  --bg-segment: #0c111a;
+  --bg-hud: rgba(13, 18, 28, 0.86);
+  --border-hairline: rgba(148, 163, 184, 0.14);
+  --border-strong: rgba(148, 163, 184, 0.24);
+  --text-primary: #f1f5f9;
+  --text-secondary: #94a3b8;
+  --text-muted: #64748b;
+  --accent: #3b82f6;
+  --accent-soft: rgba(59, 130, 246, 0.18);
+  --accent-border: rgba(96, 165, 250, 0.55);
+  --accent-text: #eff6ff;
+  --focus-ring: rgba(96, 165, 250, 0.45);
+  --slider-track: rgba(148, 163, 184, 0.20);
+  --shadow-hud: 0 8px 24px rgba(0, 0, 0, 0.34);
+  --qa-canvas-shadow: 0 18px 48px rgba(0, 0, 0, 0.50);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+[data-theme='light'] {
+  --bg-app: #dfe6ef;
+  --bg-bar: #f4f7fb;
+  --bg-rail: #f8fafc;
+  --bg-surface: #ffffff;
+  --bg-surface-hover: #eef2f7;
+  --bg-input: #ffffff;
+  --bg-segment: #e9eef5;
+  --bg-hud: rgba(248, 250, 252, 0.90);
+  --border-hairline: rgba(15, 23, 42, 0.10);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+  --accent: #2563eb;
+  --accent-soft: rgba(37, 99, 235, 0.12);
+  --accent-border: rgba(37, 99, 235, 0.45);
+  --accent-text: #1d4ed8;
+  --focus-ring: rgba(37, 99, 235, 0.30);
+  --slider-track: rgba(15, 23, 42, 0.14);
+  --shadow-hud: 0 8px 24px rgba(15, 23, 42, 0.10);
+  --qa-canvas-shadow: 0 16px 40px rgba(15, 23, 42, 0.16);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23475569' stroke-width='2.25' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+select,
+input {
+  font-family: inherit;
+}
+
+button:focus-visible,
+select:focus-visible,
+input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+/* App Shell */
+.gl-shell {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-primary);
+}
+
+/* Top Bar */
+.gl-header {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  padding: 0 18px;
+  background: var(--bg-bar);
+  border-bottom: 1px solid var(--border-hairline);
+  flex-shrink: 0;
+}
+
+.gl-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.gl-brand-emblem {
+  display: block;
+  width: 26px;
+  height: 25px;
+  flex-shrink: 0;
+}
+
+.gl-brand-wordmark {
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1;
+}
+
+.gl-brand-primary {
+  color: #f3f5f8;
+}
+
+.gl-brand-accent {
+  color: #4fe5f2;
+}
+
+[data-theme='light'] .gl-brand-primary {
+  color: #0f172a;
+}
+
+[data-theme='light'] .gl-brand-accent {
+  color: #0891b2;
+}
+
+.gl-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--bg-segment);
+  border: 1px solid var(--border-hairline);
+}
+
+.gl-segment-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 6px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.gl-segment-btn:hover {
+  color: var(--text-primary);
+}
+
+.gl-segment-btn.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+}
+
+.gl-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.gl-tool-btn {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.gl-tool-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.gl-tool-btn-val {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+/* Main Workspace */
+.gl-main {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.gl-rail {
+  width: 288px;
+  background: var(--bg-rail);
+  border-right: 1px solid var(--border-hairline);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.gl-rail::-webkit-scrollbar {
+  width: 6px;
+}
+
+.gl-rail::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 3px;
+}
+
+.gl-section {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.gl-section + .gl-section {
+  padding-top: 15px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.gl-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.gl-section-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  letter-spacing: -0.005em;
+}
+
+.gl-section-meta {
+  font-size: 11px;
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+}
+
+.gl-link-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+
+.gl-link-btn:hover {
+  color: var(--text-primary);
+}
+
+/* Inputs */
+.gl-input,
+.gl-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  transition: border-color 140ms ease;
+}
+
+.gl-select {
+  -webkit-appearance: none;
+  appearance: none;
+  padding: 0 30px 0 10px;
+  background-image: var(--select-chevron);
+  background-repeat: no-repeat;
+  background-position: right 10px center;
+  background-size: 12px 12px;
+  cursor: pointer;
+  text-overflow: ellipsis;
+}
+
+.gl-input::placeholder {
+  color: var(--text-muted);
+}
+
+.gl-input:hover,
+.gl-select:hover {
+  border-color: var(--border-strong);
+}
+
+.gl-input:focus,
+.gl-select:focus {
+  border-color: var(--accent-border);
+  outline: none;
+}
+
+/* Button Grid & Controls */
+.gl-btn-row {
+  display: flex;
+  gap: 6px;
+}
+
+.gl-btn-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.gl-btn-grid-3 {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.gl-btn-grid-4 {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.gl-ctrl-btn {
+  appearance: none;
+  height: 31px;
+  padding: 0 9px;
+  border-radius: 7px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.gl-ctrl-btn:hover {
+  background: var(--bg-surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.gl-ctrl-btn.is-active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent-text);
+}
+
+.gl-primary-btn {
+  appearance: none;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: 7px;
+  border: 1px solid rgba(96, 165, 250, 0.35);
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  transition: filter 140ms ease, transform 140ms ease;
+}
+
+.gl-primary-btn:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.gl-primary-btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+/* Custom Range Sliders */
+.gl-slider-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.gl-slider-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.gl-slider-val {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-primary);
+}
+
+.gl-range {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--slider-track);
+  cursor: pointer;
+}
+
+.gl-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-rail);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  transition: transform 120ms ease;
+}
+
+.gl-range::-webkit-slider-thumb:hover {
+  transform: scale(1.14);
+}
+
+.gl-range::-moz-range-thumb {
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--bg-rail);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+/* File Upload Drop Button */
+.gl-upload-label {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 7px;
+  border: 1px dashed var(--border-strong);
+  background: var(--bg-input);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.gl-upload-label:hover {
+  border-color: var(--accent-border);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+}
+
+.gl-upload-input {
+  display: none;
+}
+
+/* 3D Stage & Floating Frosted HUD */
+.gl-stage-wrap {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.gl-hud-top-left {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 10;
+  pointer-events: none;
+  padding: 9px 13px;
+  border-radius: 9px;
+  background: var(--bg-hud);
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--shadow-hud);
+  max-width: 380px;
+}
+
+.gl-hud-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.gl-hud-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.gl-hud-bottom-left {
+  position: absolute;
+  bottom: 14px;
+  left: 16px;
+  z-index: 10;
+  pointer-events: none;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-hud);
+  border: 1px solid var(--border-hairline);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.gl-hud-bottom-right {
+  position: absolute;
+  bottom: 14px;
+  right: 16px;
+  z-index: 10;
+  pointer-events: none;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-hud);
+  border: 1px solid var(--border-hairline);
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+/* Loading & Error States */
+.gl-state-center {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 24px;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+}
+
+/* QA Contact Sheet */
+.gl-qa-wrap {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-app);
+}
+
+.gl-qa-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 18px;
+  background: var(--bg-rail);
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.gl-qa-bar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gl-qa-meta {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.gl-qa-scroll {
+  flex: 1;
+  overflow: auto;
+  padding: 18px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+
+.gl-qa-canvas {
+  max-width: 100%;
+  height: auto;
+  border-radius: 10px;
+  border: 1px solid var(--border-hairline);
+  box-shadow: var(--qa-canvas-shadow);
+}
+
+/* Responsive visibility helpers */
+.gl-mobile-only {
+  display: none;
+}
+
+.gl-mobile-hud-btn {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  html,
+  body,
+  #root {
+    height: 100dvh;
+    overflow: hidden;
+  }
+
+  .gl-shell {
+    height: 100dvh;
+    overflow-x: hidden;
+  }
+
+  .gl-desktop-only {
+    display: none;
+  }
+
+  .gl-mobile-only {
+    display: inline;
+  }
+
+  .gl-stats-extra {
+    display: none;
+  }
+
+  /* Two-row compact header: brand + utility pills, full-width segmented tabs below */
+  .gl-header {
+    height: auto;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    padding: max(10px, env(safe-area-inset-top)) 12px 10px;
+  }
+
+  .gl-brand {
+    gap: 7px;
+  }
+
+  .gl-brand-emblem {
+    width: 22px;
+    height: 21px;
+  }
+
+  .gl-brand-wordmark {
+    font-size: 15px;
+  }
+
+  .gl-header-actions {
+    gap: 5px;
+    margin-left: auto;
+  }
+
+  .gl-tool-btn {
+    padding: 5px 8px;
+    font-size: 11px;
+    border-radius: 6px;
+    min-height: 30px;
+  }
+
+  .gl-tool-btn-lbl {
+    display: none;
+  }
+
+  .gl-segment {
+    order: 3;
+    width: 100%;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .gl-segment-btn {
+    width: 100%;
+    text-align: center;
+    padding: 7px 8px;
+    font-size: 12px;
+  }
+
+  /* Stacked workspace: 3D canvas prominently on top, scrollable controls underneath */
+  .gl-main {
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .gl-stage-wrap {
+    order: 1;
+    flex: 0 0 auto;
+    width: 100%;
+    height: 50dvh;
+    min-height: 280px;
+    max-height: 460px;
+  }
+
+  .gl-stage-wrap.is-mobile-expanded {
+    flex: 1 1 auto;
+    height: 100%;
+    max-height: none;
+  }
+
+  .gl-rail {
+    order: 2;
+    flex: 1 1 auto;
+    min-height: 0;
+    width: 100%;
+    border-right: none;
+    border-top: 1px solid var(--border-hairline);
+    padding: 14px 14px calc(22px + env(safe-area-inset-bottom));
+    gap: 14px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .gl-rail.is-mobile-hidden {
+    display: none;
+  }
+
+  /* Touch-friendly controls */
+  .gl-input,
+  .gl-select {
+    height: 38px;
+    font-size: 14px;
+  }
+
+  .gl-ctrl-btn {
+    height: 36px;
+    font-size: 12px;
+  }
+
+  .gl-range {
+    height: 6px;
+  }
+
+  .gl-range::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+  }
+
+  .gl-range::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+  }
+
+  .gl-upload-label {
+    height: 40px;
+    font-size: 12.5px;
+  }
+
+  /* Non-overlapping compact mobile HUD */
+  .gl-hud-top-left {
+    top: 10px;
+    left: 10px;
+    max-width: calc(100% - 106px);
+    padding: 6px 10px;
+    border-radius: 8px;
+  }
+
+  .gl-hud-title {
+    font-size: 12px;
+  }
+
+  .gl-hud-sub {
+    font-size: 10px;
+  }
+
+  .gl-hud-bottom-left {
+    display: none;
+  }
+
+  .gl-hud-bottom-right {
+    bottom: 10px;
+    right: 10px;
+    padding: 5px 8px;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .gl-mobile-hud-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    position: absolute;
+    z-index: 12;
+    appearance: none;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: 8px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg-hud);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    box-shadow: var(--shadow-hud);
+  }
+
+  .gl-mobile-hud-btn.is-active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--accent-text);
+  }
+
+  .gl-mobile-expand-btn {
+    top: 10px;
+    right: 10px;
+  }
+
+  .gl-mobile-play-btn {
+    bottom: 10px;
+    left: 10px;
+  }
+
+  /* QA Contact Sheet mobile toolbar */
+  .gl-qa-bar {
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .gl-qa-bar-left {
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .gl-qa-bar-left .gl-primary-btn,
+  .gl-qa-bar-left .gl-ctrl-btn {
+    flex: 1 1 auto;
+    height: 36px;
+  }
+
+  .gl-qa-meta {
+    font-size: 11px;
+  }
+
+  .gl-qa-scroll {
+    padding: 10px;
+  }
+}
+
+@media (max-width: 370px) {
+  .gl-header {
+    padding-left: 10px;
+    padding-right: 10px;
+  }
+
+  .gl-brand-wordmark {
+    font-size: 14px;
+  }
+
+  .gl-tool-btn {
+    padding: 5px 7px;
+    font-size: 10.5px;
+  }
+}
