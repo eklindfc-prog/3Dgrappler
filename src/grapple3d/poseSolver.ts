@@ -57,7 +57,7 @@ function makeBasisQuat(yAxis: THREE.Vector3, zHint: THREE.Vector3): THREE.Quater
 export function solvePlayerPose(
   jm: PlayerJoints,
   meta: Record<string, SegmentMetaEntry>,
-  thicknessScale = 1.0
+  thicknessScale = 0.92
 ): SolvedPlayerPose {
   const out: SolvedPlayerPose = {};
   const ts = clamp(thicknessScale, 0.78, 1.22);
@@ -73,6 +73,10 @@ export function solvePlayerPose(
   const zChest = safeUnit(new THREE.Vector3().crossVectors(xSh, yChest), zPelvis);
   const qChest = makeBasisQuat(yChest, zChest);
 
+  // Smooth 50/50 waist twist blend prevents hard torso steps in deep spinal twists
+  const zWaist = safeUnit(zPelvis.clone().add(zChest), zPelvis);
+  const qWaist = makeBasisQuat(yPelvis, zWaist);
+
   const yNeck = safeUnit(jm.Head.clone().sub(jm.Neck));
   const qNeck = makeBasisQuat(yNeck, zChest);
   const qHead = makeBasisQuat(yNeck, zChest);
@@ -84,7 +88,7 @@ export function solvePlayerPose(
   };
   out.waist = {
     position: hipMid.clone(),
-    quaternion: qPelvis.clone(),
+    quaternion: qWaist,
     scale: new THREE.Vector3(ts, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.80, 1.25), ts),
   };
   out.chest = {
@@ -118,15 +122,18 @@ export function solvePlayerPose(
 
     const vUa = E.clone().sub(S); const uUa = safeUnit(vUa);
     const vFa = W.clone().sub(E); const uFa = safeUnit(vFa);
+    const bendArm = reject(uFa, uUa);
+    const bendMag = bendArm.length();
+
     const vWh = H.clone().sub(W); const uWh = safeUnit(vWh, uFa);
     const palmPerp = reject(F.clone().sub(H), uWh);
-    const zPalm = palmPerp.length() > 0.01 ? safeUnit(palmPerp) : zChest.clone();
+    const zPalm = palmPerp.length() > 0.01
+      ? safeUnit(palmPerp)
+      : (bendMag > 0.05 ? safeUnit(bendArm) : zChest.clone());
 
     const hs = clamp(F.distanceTo(W) / meta[`hand_${tag}`].restLength, 0.88, 1.08);
     out[`hand_${tag}`] = { position: W.clone(), quaternion: makeBasisQuat(uWh, zPalm), scale: new THREE.Vector3(hs, hs, hs) };
 
-    const bendArm = reject(uFa, uUa);
-    const bendMag = bendArm.length();
     let hintArm = reject(zPalm, uUa);
     if (hintArm.length() < 0.15) hintArm = reject(zChest, uUa);
     hintArm = safeUnit(hintArm, zChest);

@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { resolveFrameCollisions } from './collisionSolver';
 import { DEFAULT_GRAPPLE3D_CONFIG, Grapple3DConfig } from './config';
 import { DecodedFrame, decodeFrameString, mirrorFrame } from './decoder';
 import { computeFrameCentroid, interpolateFramesCatmullRom, solvePlayerPose } from './poseSolver';
@@ -14,6 +15,7 @@ import {
 } from './sceneCore';
 
 export type CameraMode = 'external' | 'blue' | 'red';
+export type CameraPreset = 'default' | 'front' | 'side' | 'top';
 
 export interface RenderMetrics {
   fps: number;
@@ -28,6 +30,8 @@ export interface GrappleStageProps {
   speed?: number;
   onFrameTick?: (frameIndex: number) => void;
   cameraMode?: CameraMode;
+  cameraPreset?: CameraPreset;
+  presetNonce?: number;
   mirror?: boolean;
   debugAxes?: boolean;
   config?: Grapple3DConfig;
@@ -43,20 +47,32 @@ function frameCamera(
   ctrl: OrbitControls,
   decodedFrames: DecodedFrame[],
   cameraMode: CameraMode,
+  cameraPreset: CameraPreset,
   mirror: boolean
 ): void {
   if (decodedFrames.length === 0) return;
   const base = mirror ? mirrorFrame(decodedFrames[0]) : decodedFrames[0];
   const ctr = computeFrameCentroid(base);
+
   if (cameraMode === 'external') {
     ctrl.target.copy(ctr);
-    cam.position.set(ctr.x + 1.85, Math.max(1.15, ctr.y + 0.85), ctr.z + 1.95);
+    if (cameraPreset === 'top') {
+      cam.position.set(ctr.x, ctr.y + 2.65, ctr.z - 0.35);
+    } else if (cameraPreset === 'side') {
+      cam.position.set(ctr.x + 2.35, Math.max(0.95, ctr.y + 0.55), ctr.z);
+    } else if (cameraPreset === 'front') {
+      cam.position.set(ctr.x, Math.max(1.05, ctr.y + 0.65), ctr.z - 2.30);
+    } else {
+      cam.position.set(ctr.x + 1.65, Math.max(1.10, ctr.y + 0.85), ctr.z - 1.85);
+    }
   } else {
     const pIdx = cameraMode === 'blue' ? 0 : 1;
     const head = base[pIdx].Head;
     const neck = base[pIdx].Neck;
     const oppCore = base[1 - pIdx].Core;
-    const dir = oppCore.clone().sub(head).normalize();
+    const dir = oppCore.clone().sub(head);
+    if (dir.lengthSq() > 1e-4) dir.normalize();
+    else dir.set(0, 0, 1);
     ctrl.target.copy(oppCore);
     cam.position.copy(head).addScaledVector(dir, -0.55).add(new THREE.Vector3(0, 0.35, 0));
     if (cam.position.y < 0.25) cam.position.y = Math.max(0.35, neck.y + 0.3);
@@ -71,6 +87,8 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   speed = 0.5,
   onFrameTick,
   cameraMode = 'external',
+  cameraPreset = 'default',
+  presetNonce = 0,
   mirror = false,
   debugAxes = false,
   config = DEFAULT_GRAPPLE3D_CONFIG,
@@ -81,7 +99,13 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   style,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const decodedFrames = useMemo<DecodedFrame[]>(() => frames.map(decodeFrameString), [frames]);
+  const clipKey = `${frames.length}:${frames[0] ?? ''}:${frames[frames.length - 1] ?? ''}`;
+
+  const decodedFrames = useMemo<DecodedFrame[]>(() => {
+    const raw = frames.map(decodeFrameString);
+    if (!config.antiClip) return raw;
+    return raw.map((fr) => resolveFrameCollisions(fr, config.limbThicknessScale, 9));
+  }, [clipKey, config.antiClip, config.limbThicknessScale]);
 
   const liveRef = useRef({
     decodedFrames,
@@ -90,6 +114,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     speed,
     onFrameTick,
     cameraMode,
+    cameraPreset,
     mirror,
     debugAxes,
     config,
@@ -102,6 +127,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     speed,
     onFrameTick,
     cameraMode,
+    cameraPreset,
     mirror,
     debugAxes,
     config,
@@ -115,12 +141,9 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   const ctrlRef = useRef<OrbitControls | null>(null);
 
   useEffect(() => {
-    if (!playing) {
-      internalFrameRef.current = frameIndex;
-    }
+    if (!playing) internalFrameRef.current = frameIndex;
   }, [frameIndex, playing]);
 
-  const clipKey = `${frames.length}:${frames[0] ?? ''}`;
   useEffect(() => {
     internalFrameRef.current = 0;
   }, [clipKey]);
@@ -140,14 +163,14 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     if (!container) return;
     let disposed = false;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(Math.max(1, container.clientWidth), Math.max(1, container.clientHeight));
     container.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(
-      40,
+      38,
       Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
       0.05,
       50
@@ -159,7 +182,14 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     controls.dampingFactor = 0.08;
     ctrlRef.current = controls;
 
-    frameCamera(camera, controls, liveRef.current.decodedFrames, liveRef.current.cameraMode, liveRef.current.mirror);
+    frameCamera(
+      camera,
+      controls,
+      liveRef.current.decodedFrames,
+      liveRef.current.cameraMode,
+      liveRef.current.cameraPreset,
+      liveRef.current.mirror
+    );
 
     const studio = setupStudioLighting(renderer, scene, liveRef.current.config);
     studioRef.current = studio;
@@ -205,8 +235,11 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         }
 
         if (rigsRef.current && assetRef) {
-          const interp = interpolateFramesCatmullRom(df, internalFrameRef.current);
-          const liveFrame = st.mirror ? mirrorFrame(interp) : interp;
+          let liveFrame = interpolateFramesCatmullRom(df, internalFrameRef.current);
+          if (st.config.antiClip && df.length > 1) {
+            liveFrame = resolveFrameCollisions(liveFrame, st.config.limbThicknessScale, 2);
+          }
+          if (st.mirror) liveFrame = mirrorFrame(liveFrame);
           rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale));
           rigsRef.current[1].applyPose(solvePlayerPose(liveFrame[1], assetRef.meta.segments, st.config.limbThicknessScale));
         }
@@ -256,12 +289,13 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     };
   }, [assetBaseUrl, preloadedAsset]);
 
+  // Trigger camera reframe ONLY on intentional user mode/preset/clip changes (NEVER on parent array re-renders!)
   useEffect(() => {
     const cam = camRef.current;
     const ctrl = ctrlRef.current;
     if (!cam || !ctrl) return;
-    frameCamera(cam, ctrl, decodedFrames, cameraMode, mirror);
-  }, [cameraMode, mirror, clipKey, decodedFrames]);
+    frameCamera(cam, ctrl, liveRef.current.decodedFrames, cameraMode, cameraPreset, mirror);
+  }, [cameraMode, cameraPreset, presetNonce, mirror, clipKey]);
 
   return (
     <div

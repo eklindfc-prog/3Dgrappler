@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { resolveFrameCollisions } from '../grapple3d/collisionSolver';
 import { Grapple3DConfig } from '../grapple3d/config';
 import { DecodedFrame, decodeFrameString, GrappleClip, mirrorFrame } from '../grapple3d/decoder';
 import { computeFrameCentroid, interpolateFramesCatmullRom, solvePlayerPose } from '../grapple3d/poseSolver';
@@ -53,7 +54,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     renderer.setPixelRatio(1);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(38, PANEL_W / PANEL_H, 0.05, 50);
+    const camera = new THREE.PerspectiveCamera(36, PANEL_W / PANEL_H, 0.05, 50);
     const studio = setupStudioLighting(renderer, scene, config);
 
     const rig0 = createFighterRig(asset, 0, config);
@@ -67,16 +68,16 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     const getFrames = (id: string) => byId.get(id) ?? byId.get(clips[0]?.id ?? '') ?? [];
 
     const panels: QaPanel[] = [
-      { label: '1. Clean Mannequin — Front', mode: 'rest', camOffset: [0, 0.96, 2.50], lookOffset: [0, 0.90, 0] },
-      { label: '2. Clean Mannequin — Side', mode: 'rest', camOffset: [2.40, 0.96, 0.15], lookOffset: [0, 0.90, 0] },
-      { label: '3. Clean Mannequin — Back', mode: 'rest', camOffset: [0, 0.96, -2.50], lookOffset: [0, 0.90, 0] },
-      { label: '4. Back Control (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [1.55, 1.05, 1.45] },
-      { label: '5. Pre-Web (L4607 f3)', mode: 'pose', clipId: 'back_to_pre_web', frame: 3, camOffset: [1.55, 1.05, 1.45] },
+      { label: '1. Pro Athlete — Front', mode: 'rest', camOffset: [0, 0.96, 2.45], lookOffset: [0, 0.90, 0] },
+      { label: '2. Head & Collar Close-Up (3/4)', mode: 'rest', camOffset: [0.36, 1.66, 0.56], lookOffset: [0, 1.58, 0.02] },
+      { label: '3. Pro Athlete — Back', mode: 'rest', camOffset: [0, 0.96, -2.45], lookOffset: [0, 0.90, 0] },
+      { label: '4. Back Control (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [1.35, 1.05, -1.55] },
+      { label: '5. Pre-Web (L4607 f3)', mode: 'pose', clipId: 'back_to_pre_web', frame: 3, camOffset: [1.35, 1.05, -1.55] },
       { label: '6. Spiderweb Leg Swing (L4626 f3)', mode: 'pose', clipId: 'to_spider_web', frame: 3, camOffset: [-1.45, 1.15, 1.55] },
       { label: '7. Trap Far Arm (L4679 f2)', mode: 'pose', clipId: 'trap_far_arm', frame: 2, camOffset: [1.55, 1.05, -1.45] },
-      { label: '8. Grip & Head Close-Up (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [0.72, 0.48, 0.72], closeupJoint: 'Head' },
-      { label: '9. Parity: NORMAL (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, mirror: false, camOffset: [0.2, 1.45, 1.95] },
-      { label: '10. Parity: MIRROR (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, mirror: true, camOffset: [0.2, 1.45, 1.95] },
+      { label: '8. Grip & Head Close-Up (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, camOffset: [0.65, 0.52, -0.78], closeupJoint: 'Head' },
+      { label: '9. Parity: NORMAL (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, mirror: false, camOffset: [0.2, 1.45, -1.95] },
+      { label: '10. Parity: MIRROR (L4607 f0)', mode: 'pose', clipId: 'back_to_pre_web', frame: 0, mirror: true, camOffset: [0.2, 1.45, -1.95] },
       { label: '11. Spiderweb Seq f1.5', mode: 'pose', clipId: 'to_spider_web', frame: 1.5, camOffset: [-1.45, 1.15, 1.55] },
       { label: '12. Spiderweb Seq f5.5', mode: 'pose', clipId: 'to_spider_web', frame: 5.5, camOffset: [-1.45, 1.15, 1.55] },
     ];
@@ -99,8 +100,9 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
         rig1.group.visible = true;
         const frames = getFrames(p.clipId ?? '');
         if (frames.length > 0) {
-          const interp = interpolateFramesCatmullRom(frames, p.frame ?? 0);
-          const live = p.mirror ? mirrorFrame(interp) : interp;
+          let live = interpolateFramesCatmullRom(frames, p.frame ?? 0);
+          if (config.antiClip) live = resolveFrameCollisions(live, config.limbThicknessScale, 9);
+          if (p.mirror) live = mirrorFrame(live);
           rig0.applyPose(solvePlayerPose(live[0], asset.meta.segments, config.limbThicknessScale));
           rig1.applyPose(solvePlayerPose(live[1], asset.meta.segments, config.limbThicknessScale));
           const target = p.closeupJoint === 'Head'
@@ -140,7 +142,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     const c = canvasRef.current;
     if (!c) return;
     const a = document.createElement('a');
-    a.download = `grappling-lab-3d-qa${debugAxes ? '-axes' : ''}.png`;
+    a.download = `grappling-lab-3d-v5-qa${debugAxes ? '-axes' : ''}.png`;
     a.href = c.toDataURL('image/png');
     a.click();
   };
@@ -162,7 +164,7 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
           Debug Axes: {debugAxes ? 'ON' : 'OFF'}
         </button>
         <span style={{ fontSize: 12, color: '#93a2b4' }}>
-          {rendering ? 'Rendering 12-panel QA sheet...' : '12 panels ready · 1920×1116 PNG'}
+          {rendering ? 'Rendering 12-panel v5 QA sheet...' : `12 panels ready · Anti-Clip ${config.antiClip ? 'ON' : 'OFF'} · Kit ${config.kitStyle.toUpperCase()}`}
         </span>
       </div>
       <div style={{ flex: 1, overflow: 'auto', padding: 16, display: 'flex', justifyContent: 'center', alignItems: 'flex-start' }}>

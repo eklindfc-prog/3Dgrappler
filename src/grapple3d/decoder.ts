@@ -37,15 +37,18 @@ function decode2(tok: string): number {
   return (62 * a + b) / 1000.0;
 }
 
+/**
+ * Native right-handed GrappleMap decoder (X, Y, Z without axis-swapping reflection).
+ */
 export function decodeFrameString(fstr: string): DecodedFrame {
   const players: PlayerJoints[] = [];
   for (let p = 0; p < 2; p++) {
     const map = {} as PlayerJoints;
     for (let j = 0; j < 23; j++) {
       const base = 6 * (23 * p + j);
-      const x = decode2(fstr.slice(base + 4, base + 6)) - 2.0;
+      const x = decode2(fstr.slice(base, base + 2)) - 2.0;
       const y = decode2(fstr.slice(base + 2, base + 4));
-      const z = decode2(fstr.slice(base, base + 2)) - 2.0;
+      const z = decode2(fstr.slice(base + 4, base + 6)) - 2.0;
       map[JOINT_NAMES[j]] = new THREE.Vector3(x, y, z);
     }
     players.push(map);
@@ -101,6 +104,7 @@ export function parseGrappleMapFile(rawText: string, maxEntries = 3000): Grapple
   const clips: GrappleClip[] = [];
   const exactFrameRe = /^[a-zA-Z0-9]{276}$/;
   const tokenFrameRe = /\b([a-zA-Z0-9]{276})\b/;
+  const structuralHeaderRe = /^(position|transition|tags?|properties|props|from|to|id|mirror|reverse)\b/i;
 
   let curFrames: string[] = [];
   let curLabel = '';
@@ -132,20 +136,17 @@ export function parseGrappleMapFile(rawText: string, maxEntries = 3000): Grapple
       if (clips.length >= maxEntries) break;
       continue;
     }
-
     if (exactFrameRe.test(trimmed)) {
       if (curFrames.length === 0) curStartLine = i + 1;
       curFrames.push(trimmed);
       continue;
     }
-
     const embedded = tokenFrameRe.exec(trimmed);
     if (embedded) {
       if (curFrames.length === 0) curStartLine = i + 1;
       curFrames.push(embedded[1]);
       continue;
     }
-
     if (/^tags?[:\s]/i.test(trimmed)) {
       curTags = trimmed.replace(/^tags?[:\s]+/i, '').trim().split(/[\s,]+/).filter(Boolean);
     } else if (!trimmed.startsWith('#') && !trimmed.startsWith('//') && trimmed.length < 140) {
@@ -153,7 +154,7 @@ export function parseGrappleMapFile(rawText: string, maxEntries = 3000): Grapple
         flush();
         if (clips.length >= maxEntries) break;
       }
-      if (!curLabel && !/^(from|to|id|props|properties)[:\s]/i.test(trimmed)) {
+      if (!curLabel && !structuralHeaderRe.test(trimmed)) {
         curLabel = trimmed.replace(/^(name|description|title)[:\s]+/i, '').trim();
       }
     }
