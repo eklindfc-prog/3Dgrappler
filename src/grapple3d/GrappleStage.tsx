@@ -1,8 +1,13 @@
 import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { EffectComposer } from 'three/examples/jsm/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/examples/jsm/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/examples/jsm/postprocessing/GTAOPass.js';
+import { OutputPass } from 'three/examples/jsm/postprocessing/OutputPass.js';
+import { SMAAPass } from 'three/examples/jsm/postprocessing/SMAAPass.js';
 import { resolveFrameCollisions } from './collisionSolver';
-import { DEFAULT_GRAPPLE3D_CONFIG, Grapple3DConfig } from './config';
+import { DEFAULT_GRAPPLE3D_CONFIG, Grapple3DConfig, resolveQualityTier } from './config';
 import { DecodedFrame, decodeFrameString, mirrorFrame } from './decoder';
 import { computeFrameCentroid, interpolateFramesCatmullRom, solvePlayerPose } from './poseSolver';
 import {
@@ -15,12 +20,13 @@ import {
 } from './sceneCore';
 
 export type CameraMode = 'external' | 'blue' | 'red';
-export type CameraPreset = 'default' | 'front' | 'side' | 'top';
+export type CameraPreset = 'default' | 'front' | 'side' | 'top' | 'head' | 'feet';
 
 export interface RenderMetrics {
   fps: number;
   calls: number;
   triangles: number;
+  qualityTier: string;
 }
 
 export interface GrappleStageProps {
@@ -55,14 +61,25 @@ function frameCamera(
   const ctr = computeFrameCentroid(base);
 
   if (cameraMode === 'external') {
-    ctrl.target.copy(ctr);
-    if (cameraPreset === 'top') {
+    if (cameraPreset === 'head') {
+      const hCtr = base[0].Head.clone().add(base[1].Head).multiplyScalar(0.5);
+      ctrl.target.copy(hCtr);
+      cam.position.set(hCtr.x + 0.55, Math.max(0.35, hCtr.y + 0.35), hCtr.z - 0.65);
+    } else if (cameraPreset === 'feet') {
+      const fCtr = base[0].LeftAnkle.clone().add(base[0].RightAnkle).multiplyScalar(0.5);
+      ctrl.target.copy(fCtr);
+      cam.position.set(fCtr.x + 0.48, Math.max(0.24, fCtr.y + 0.28), fCtr.z - 0.55);
+    } else if (cameraPreset === 'top') {
+      ctrl.target.copy(ctr);
       cam.position.set(ctr.x, ctr.y + 2.65, ctr.z - 0.35);
     } else if (cameraPreset === 'side') {
+      ctrl.target.copy(ctr);
       cam.position.set(ctr.x + 2.35, Math.max(0.95, ctr.y + 0.55), ctr.z);
     } else if (cameraPreset === 'front') {
+      ctrl.target.copy(ctr);
       cam.position.set(ctr.x, Math.max(1.05, ctr.y + 0.65), ctr.z - 2.30);
     } else {
+      ctrl.target.copy(ctr);
       cam.position.set(ctr.x + 1.65, Math.max(1.10, ctr.y + 0.85), ctr.z - 1.85);
     }
   } else {
@@ -99,7 +116,8 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   style,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const clipKey = `${frames.length}:${frames[0] ?? ''}:${frames[frames.length - 1] ?? ''}`;
+  const clipKey = `${frames.length}:${frames[0] ?? ''}:${frames[frames.length >> 1] ?? ''}:${frames[frames.length - 1] ?? ''}`;
+  const resolvedQuality = resolveQualityTier(config.quality);
 
   const decodedFrames = useMemo<DecodedFrame[]>(() => {
     const raw = frames.map(decodeFrameString);
@@ -118,6 +136,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     mirror,
     debugAxes,
     config,
+    resolvedQuality,
     onMetrics,
   });
   liveRef.current = {
@@ -131,6 +150,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     mirror,
     debugAxes,
     config,
+    resolvedQuality,
     onMetrics,
   };
 
@@ -139,6 +159,9 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   const studioRef = useRef<StudioRig | null>(null);
   const camRef = useRef<THREE.PerspectiveCamera | null>(null);
   const ctrlRef = useRef<OrbitControls | null>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const sceneRef = useRef<THREE.Scene | null>(null);
+  const composerRef = useRef<EffectComposer | null>(null);
 
   useEffect(() => {
     if (!playing) internalFrameRef.current = frameIndex;
@@ -158,23 +181,77 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
     }
   }, [config, debugAxes]);
 
+  // Swap quality settings (pixelRatio, shadow resolution, GTAO composer) WITHOUT recreating WebGLRenderer or rigs!
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    const scene = sceneRef.current;
+    const camera = camRef.current;
+    const container = mountRef.current;
+    const studio = studioRef.current;
+    if (!renderer || !scene || !camera || !container || !studio) return;
+
+    const w = Math.max(1, container.clientWidth);
+    const h = Math.max(1, container.clientHeight);
+    const maxDpr = resolvedQuality === 'mobile' ? 1.75 : 2;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+    renderer.setSize(w, h);
+    studio.updateQuality(resolvedQuality);
+
+    if (composerRef.current) {
+      composerRef.current.dispose();
+      composerRef.current = null;
+    }
+
+    if (resolvedQuality === 'ultra') {
+      try {
+        const comp = new EffectComposer(renderer);
+        comp.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+        comp.setSize(w, h);
+        comp.addPass(new RenderPass(scene, camera));
+        const gtao = new GTAOPass(scene, camera, w, h);
+        gtao.output = GTAOPass.OUTPUT.Default;
+        gtao.blendIntensity = 0.42;
+        gtao.updateGtaoMaterial({
+          radius: 0.18,
+          distanceExponent: 1.5,
+          thickness: 0.28,
+          scale: 1.0,
+          samples: 12,
+        });
+        comp.addPass(gtao);
+        comp.addPass(new OutputPass());
+        comp.addPass(new SMAAPass());
+        composerRef.current = comp;
+      } catch (err) {
+        console.warn('[GrappleStage] ULTRA GTAO fallback to native MSAA:', err);
+        composerRef.current = null;
+      }
+    }
+  }, [resolvedQuality]);
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
     let disposed = false;
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: false });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.setSize(Math.max(1, container.clientWidth), Math.max(1, container.clientHeight));
+    const initW = Math.max(1, container.clientWidth);
+    const initH = Math.max(1, container.clientHeight);
+    const maxDpr = liveRef.current.resolvedQuality === 'mobile' ? 1.75 : 2;
+
+    // Always keep antialias: true so GTAO fallback and Mobile/High stay crisp
+    const renderer = new THREE.WebGLRenderer({
+      antialias: true,
+      powerPreference: 'high-performance',
+      preserveDrawingBuffer: false,
+    });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+    renderer.setSize(initW, initH);
     container.appendChild(renderer.domElement);
+    rendererRef.current = renderer;
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(
-      38,
-      Math.max(1, container.clientWidth) / Math.max(1, container.clientHeight),
-      0.05,
-      50
-    );
+    sceneRef.current = scene;
+    const camera = new THREE.PerspectiveCamera(38, initW / initH, 0.04, 50);
     camRef.current = camera;
 
     const controls = new OrbitControls(camera, renderer.domElement);
@@ -191,8 +268,34 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       liveRef.current.mirror
     );
 
-    const studio = setupStudioLighting(renderer, scene, liveRef.current.config);
+    const studio = setupStudioLighting(renderer, scene, liveRef.current.config, preloadedAsset?.textures ?? null);
     studioRef.current = studio;
+
+    if (liveRef.current.resolvedQuality === 'ultra') {
+      try {
+        const comp = new EffectComposer(renderer);
+        comp.setPixelRatio(Math.min(window.devicePixelRatio, maxDpr));
+        comp.setSize(initW, initH);
+        comp.addPass(new RenderPass(scene, camera));
+        const gtao = new GTAOPass(scene, camera, initW, initH);
+        gtao.output = GTAOPass.OUTPUT.Default;
+        gtao.blendIntensity = 0.42;
+        gtao.updateGtaoMaterial({
+          radius: 0.18,
+          distanceExponent: 1.5,
+          thickness: 0.28,
+          scale: 1.0,
+          samples: 12,
+        });
+        comp.addPass(gtao);
+        comp.addPass(new OutputPass());
+        comp.addPass(new SMAAPass());
+        composerRef.current = comp;
+      } catch (err) {
+        console.warn('[GrappleStage] ULTRA GTAO fallback to native MSAA:', err);
+        composerRef.current = null;
+      }
+    }
 
     let assetRef: LoadedGrapplerAsset | null = null;
     let rafId = 0;
@@ -205,6 +308,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       const loaded = preloadedAsset ?? (await loadGrapplerAsset(assetBaseUrl));
       if (disposed) return;
       assetRef = loaded;
+      studio.setTextures(loaded.textures);
       const r0 = createFighterRig(loaded, 0, liveRef.current.config);
       const r1 = createFighterRig(loaded, 1, liveRef.current.config);
       r0.setDebugAxes(liveRef.current.debugAxes);
@@ -242,11 +346,25 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
           if (st.mirror) liveFrame = mirrorFrame(liveFrame);
           rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale));
           rigsRef.current[1].applyPose(solvePlayerPose(liveFrame[1], assetRef.meta.segments, st.config.limbThicknessScale));
+          rigsRef.current[0].updateAoCapsules(liveFrame[0], liveFrame[1], st.config.limbThicknessScale);
+          rigsRef.current[1].updateAoCapsules(liveFrame[1], liveFrame[0], st.config.limbThicknessScale);
+          studio.updateFrameContact(liveFrame, computeFrameCentroid(liveFrame));
         }
       }
 
       controls.update();
-      renderer.render(scene, camera);
+      const comp = composerRef.current;
+      if (comp) {
+        try {
+          comp.render();
+        } catch {
+          comp.dispose();
+          composerRef.current = null;
+          renderer.render(scene, camera);
+        }
+      } else {
+        renderer.render(scene, camera);
+      }
 
       fpsAccum += dt;
       fpsCount++;
@@ -255,6 +373,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
           fps: Math.round(fpsCount / fpsAccum),
           calls: renderer.info.render.calls,
           triangles: renderer.info.render.triangles,
+          qualityTier: composerRef.current ? 'ULTRA (GTAO+SMAA)' : st.resolvedQuality.toUpperCase(),
         });
         fpsAccum = 0;
         fpsCount = 0;
@@ -269,6 +388,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         camera.aspect = w / h;
         camera.updateProjectionMatrix();
         renderer.setSize(w, h);
+        composerRef.current?.setSize(w, h);
       }
     });
     ro.observe(container);
@@ -278,18 +398,28 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
       cancelAnimationFrame(rafId);
       ro.disconnect();
       controls.dispose();
-      rigsRef.current?.[0].dispose();
-      rigsRef.current?.[1].dispose();
-      rigsRef.current = null;
+      composerRef.current?.dispose();
+      composerRef.current = null;
+      if (rigsRef.current) {
+        scene.remove(rigsRef.current[0].group, rigsRef.current[1].group);
+        rigsRef.current[0].dispose();
+        rigsRef.current[1].dispose();
+        rigsRef.current = null;
+      }
       studio.dispose();
+      studioRef.current = null;
       renderer.dispose();
+      renderer.forceContextLoss();
+      rendererRef.current = null;
+      sceneRef.current = null;
+      camRef.current = null;
+      ctrlRef.current = null;
       if (renderer.domElement.parentNode === container) {
         container.removeChild(renderer.domElement);
       }
     };
   }, [assetBaseUrl, preloadedAsset]);
 
-  // Trigger camera reframe ONLY on intentional user mode/preset/clip changes (NEVER on parent array re-renders!)
   useEffect(() => {
     const cam = camRef.current;
     const ctrl = ctrlRef.current;

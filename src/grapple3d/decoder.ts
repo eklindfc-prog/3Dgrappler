@@ -41,6 +41,11 @@ function decode2(tok: string): number {
  * Native right-handed GrappleMap decoder (X, Y, Z without axis-swapping reflection).
  */
 export function decodeFrameString(fstr: string): DecodedFrame {
+  if (typeof fstr !== 'string' || fstr.length !== 276) {
+    throw new Error(
+      `Invalid GrappleMap frame string: expected 276 characters, got ${typeof fstr === 'string' ? fstr.length : typeof fstr}`
+    );
+  }
   const players: PlayerJoints[] = [];
   for (let p = 0; p < 2; p++) {
     const map = {} as PlayerJoints;

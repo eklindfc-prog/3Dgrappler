@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import { Grapple3DConfig, PlayerPalette, THEME_SURFACES } from './config';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
+import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES } from './config';
+import { DecodedFrame, PlayerJoints } from './decoder';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
 
 export type MaterialSlotName =
+  | 'mat_head'
   | 'mat_rashguard'
   | 'mat_shorts'
   | 'mat_arm_lower'
@@ -13,84 +15,149 @@ export type MaterialSlotName =
   | 'mat_palm'
   | 'mat_sole';
 
+export interface SharedTexturePack {
+  lycraNormal: THREE.Texture;
+  ripstopNormal: THREE.Texture;
+  skinNormal: THREE.Texture;
+  tatamiDark: THREE.Texture;
+  tatamiLight: THREE.Texture;
+  faceP0Albedo: THREE.Texture;
+  faceP0Rough: THREE.Texture;
+  faceP1Albedo: THREE.Texture;
+  faceP1Rough: THREE.Texture;
+  dispose: () => void;
+}
+
 export interface LoadedGrapplerAsset {
   templateRoot: THREE.Group;
   meta: SegmentMetaFile;
+  textures: SharedTexturePack;
 }
 
-const AXES_SEGMENTS = new Set(['head', 'pelvis', 'hand_L', 'hand_R', 'foot_L', 'foot_R']);
+const AXES_BONES = new Set(['head', 'pelvis', 'hand_L', 'hand_R', 'foot_L', 'foot_R']);
 const assetCache = new Map<string, Promise<LoadedGrapplerAsset>>();
+const OPP_CAP_COUNT = 12;
+const FLOOR_CONTACT_COUNT = 18;
 
-function createFabricMicroTexture(): THREE.DataTexture {
-  const size = 64;
-  const data = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const u = (x / size) * Math.PI * 2;
-      const v = (y / size) * Math.PI * 2;
-      const lycra = 0.5 + 0.28 * Math.sin(u * 16) * Math.cos(v * 16) + 0.14 * Math.sin(u * 32 + v * 16);
-      const ripstop = 0.5 + 0.24 * Math.sin(u * 8) + 0.24 * Math.sin(v * 8) - 0.10 * Math.cos((u + v) * 16);
-      const skin = 0.5 + 0.20 * Math.sin(u * 3 + Math.cos(v * 5)) * Math.cos(v * 4 + Math.sin(u * 3)) + 0.10 * Math.sin(u * 7 - v * 9);
-      const hair = 0.5 + 0.26 * Math.sin(u * 14 + Math.sin(v * 10)) + 0.22 * Math.cos(v * 20 - u * 6);
-      const idx = (y * size + x) * 4;
-      data[idx] = Math.round(Math.max(0, Math.min(1, lycra)) * 255);
-      data[idx + 1] = Math.round(Math.max(0, Math.min(1, ripstop)) * 255);
-      data[idx + 2] = Math.round(Math.max(0, Math.min(1, skin)) * 255);
-      data[idx + 3] = Math.round(Math.max(0, Math.min(1, hair)) * 255);
-    }
-  }
-  const tex = new THREE.DataTexture(data, size, size, THREE.RGBAFormat);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.magFilter = THREE.LinearFilter;
-  tex.minFilter = THREE.LinearMipmapLinearFilter;
-  tex.generateMipmaps = true;
+function makeFallbackTexture(r: number, g: number, b: number, isSrgb: boolean): THREE.DataTexture {
+  const data = new Uint8Array([r, g, b, 255]);
+  const tex = new THREE.DataTexture(data, 1, 1, THREE.RGBAFormat);
+  tex.flipY = false;
+  if (isSrgb) tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
 
-/**
- * Generates a realistic matte vinyl BJJ tatami tile texture (256x256, repeating)
- * with fine rice-straw / vinyl grain and recessed tile seams.
- */
-function createTatamiMatTexture(baseHex: string, seamHex: string, maxAnisotropy: number): THREE.CanvasTexture {
-  const size = 256;
-  const canvas = document.createElement('canvas');
-  canvas.width = size;
-  canvas.height = size;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = baseHex;
-  ctx.fillRect(0, 0, size, size);
-
-  // Subtle woven tatami vinyl grain
-  ctx.fillStyle = 'rgba(255,255,255,0.018)';
-  for (let y = 0; y < size; y += 4) {
-    ctx.fillRect(0, y, size, 1);
+async function loadTextureSafe(
+  loader: THREE.TextureLoader,
+  url: string,
+  opts: { srgb?: boolean; repeat?: number; maxAniso?: number; fallbackRgb: [number, number, number] }
+): Promise<THREE.Texture> {
+  try {
+    const tex = await loader.loadAsync(url);
+    tex.flipY = false;
+    if (opts.srgb) tex.colorSpace = THREE.SRGBColorSpace;
+    if (opts.repeat && opts.repeat > 1) {
+      tex.wrapS = THREE.RepeatWrapping;
+      tex.wrapT = THREE.RepeatWrapping;
+      tex.repeat.set(opts.repeat, opts.repeat);
+    }
+    if (opts.maxAniso) tex.anisotropy = Math.min(8, opts.maxAniso);
+    tex.needsUpdate = true;
+    return tex;
+  } catch (err) {
+    console.warn(`[grapple3d] Missing texture ${url}, using fallback:`, err);
+    return makeFallbackTexture(opts.fallbackRgb[0], opts.fallbackRgb[1], opts.fallbackRgb[2], !!opts.srgb);
   }
-  ctx.fillStyle = 'rgba(0,0,0,0.022)';
-  for (let x = 0; x < size; x += 8) {
-    ctx.fillRect(x, 0, 1, size);
-  }
+}
 
-  // Crisp recessed tatami mat tile border seam
-  ctx.strokeStyle = seamHex;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(2, 2, size - 4, size - 4);
+async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTexturePack> {
+  const loader = new THREE.TextureLoader();
+  const tDir = `${base}/textures`;
+  const [
+    lycraNormal,
+    ripstopNormal,
+    skinNormal,
+    tatamiDark,
+    tatamiLight,
+    faceP0Albedo,
+    faceP0Rough,
+    faceP1Albedo,
+    faceP1Rough,
+  ] = await Promise.all([
+    loadTextureSafe(loader, `${tDir}/lycra_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
+    loadTextureSafe(loader, `${tDir}/ripstop_normal.png`, { repeat: 4, maxAniso, fallbackRgb: [128, 128, 255] }),
+    loadTextureSafe(loader, `${tDir}/skin_normal.png`, { repeat: 3, maxAniso, fallbackRgb: [128, 128, 255] }),
+    loadTextureSafe(loader, `${tDir}/tatami_dark.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [31, 37, 47] }),
+    loadTextureSafe(loader, `${tDir}/tatami_light.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [207, 214, 224] }),
+    loadTextureSafe(loader, `${tDir}/face_p0_albedo.webp`, { srgb: true, maxAniso, fallbackRgb: [200, 146, 114] }),
+    loadTextureSafe(loader, `${tDir}/face_p0_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
+    loadTextureSafe(loader, `${tDir}/face_p1_albedo.webp`, { srgb: true, maxAniso, fallbackRgb: [181, 127, 97] }),
+    loadTextureSafe(loader, `${tDir}/face_p1_rough.png`, { maxAniso, fallbackRgb: [164, 164, 164] }),
+  ]);
 
-  // Subtle inner bevel highlight along tile edge
-  ctx.strokeStyle = 'rgba(255,255,255,0.028)';
-  ctx.lineWidth = 1.5;
-  ctx.strokeRect(5, 5, size - 10, size - 10);
+  const all = [
+    lycraNormal,
+    ripstopNormal,
+    skinNormal,
+    tatamiDark,
+    tatamiLight,
+    faceP0Albedo,
+    faceP0Rough,
+    faceP1Albedo,
+    faceP1Rough,
+  ];
+  return {
+    lycraNormal,
+    ripstopNormal,
+    skinNormal,
+    tatamiDark,
+    tatamiLight,
+    faceP0Albedo,
+    faceP0Rough,
+    faceP1Albedo,
+    faceP1Rough,
+    dispose() {
+      for (const t of all) t.dispose();
+    },
+  };
+}
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(9, 9);
-  tex.anisotropy = Math.min(8, maxAnisotropy);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.needsUpdate = true;
-  return tex;
+function createGymSoftboxEnvironment(renderer: THREE.WebGLRenderer): { tex: THREE.Texture; dispose: () => void } {
+  const pmrem = new THREE.PMREMGenerator(renderer);
+  const envScene = new THREE.Scene();
+  envScene.background = new THREE.Color('#141922');
+
+  const boxGeo = new THREE.PlaneGeometry(1, 1);
+  const addSoftbox = (pos: [number, number, number], scale: [number, number], color: string, intensity: number) => {
+    const mat = new THREE.MeshBasicMaterial({ color: new THREE.Color(color).multiplyScalar(intensity), side: THREE.DoubleSide });
+    const mesh = new THREE.Mesh(boxGeo, mat);
+    mesh.position.set(pos[0], pos[1], pos[2]);
+    mesh.scale.set(scale[0], scale[1], 1);
+    mesh.lookAt(0, 0, 0);
+    envScene.add(mesh);
+    return mat;
+  };
+
+  const mats = [
+    addSoftbox([0, 6.5, 0], [8.5, 8.5], '#fffbf5', 2.0),
+    addSoftbox([4.5, 3.8, 4.0], [5.0, 4.0], '#fff3e4', 1.55),
+    addSoftbox([-5.0, 3.2, -4.5], [5.5, 4.0], '#c9e0ff', 1.35),
+    addSoftbox([-4.5, 2.2, 4.0], [4.5, 3.5], '#d9e3f0', 0.70),
+    addSoftbox([0, -4.0, 0], [10.0, 10.0], '#242b36', 0.45),
+  ];
+
+  const rt = pmrem.fromScene(envScene, 0.08);
+  boxGeo.dispose();
+  mats.forEach((m) => m.dispose());
+  pmrem.dispose();
+
+  return {
+    tex: rt.texture,
+    dispose() {
+      rt.dispose();
+    },
+  };
 }
 
 export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrapplerAsset> {
@@ -99,98 +166,215 @@ export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrap
   if (existing) return existing;
 
   const promise = (async () => {
-    const [metaRes, gltf] = await Promise.all([
+    const [metaRes, gltf, textures] = await Promise.all([
       fetch(`${base}/segment_meta.json`),
       new GLTFLoader().loadAsync(`${base}/grappler_clean.glb`),
+      loadSharedTextures(base, 8),
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
-    return { templateRoot: gltf.scene, meta };
-  })();
+    return { templateRoot: gltf.scene, meta, textures };
+  })().catch((err) => {
+    // Evict failed promise so retries can recover cleanly
+    assetCache.delete(base);
+    throw err;
+  });
+
   assetCache.set(base, promise);
   return promise;
 }
 
 export interface StudioRig {
+  maxAnisotropy: number;
+  resolvedQuality: ResolvedQuality;
+  setTextures: (textures: SharedTexturePack) => void;
   updateConfig: (cfg: Grapple3DConfig) => void;
+  updateQuality: (q: ResolvedQuality) => void;
+  updateFrameContact: (frame: DecodedFrame | null, center?: THREE.Vector3) => void;
   dispose: () => void;
 }
 
 export function setupStudioLighting(
   renderer: THREE.WebGLRenderer,
   scene: THREE.Scene,
-  cfg: Grapple3DConfig
+  cfg: Grapple3DConfig,
+  initialTextures?: SharedTexturePack | null
 ): StudioRig {
+  let qTier = resolveQualityTier(cfg.quality);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 0.97;
+  renderer.toneMappingExposure = 0.98;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-  const pmrem = new THREE.PMREMGenerator(renderer);
-  const envTex = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
-  scene.environment = envTex;
+  const envRig = createGymSoftboxEnvironment(renderer);
+  scene.environment = envRig.tex;
 
   const surf = THEME_SURFACES[cfg.theme];
   scene.environmentIntensity = cfg.envIntensity;
   scene.background = new THREE.Color(surf.bg);
 
-  // Soft overhead gym fill (inspired by flat, glare-free sparring room lighting)
-  const hemi = new THREE.HemisphereLight('#ffffff', '#6d7b8e', 0.58);
+  const hemi = new THREE.HemisphereLight('#ffffff', '#5a687a', 0.48);
   scene.add(hemi);
 
-  const keyLight = new THREE.DirectionalLight('#fffaf3', cfg.keyIntensity);
-  keyLight.position.set(2.6, 5.4, 3.0);
+  const keyLight = new THREE.DirectionalLight('#fffaf2', cfg.keyIntensity);
+  keyLight.position.set(2.4, 5.2, 2.8);
   keyLight.castShadow = true;
-  const shadowRes = typeof window !== 'undefined' && window.innerWidth < 768 ? 1024 : 2048;
+  const shadowRes = qTier === 'mobile' ? 1024 : 2048;
   keyLight.shadow.mapSize.set(shadowRes, shadowRes);
-  keyLight.shadow.camera.near = 0.5;
-  keyLight.shadow.camera.far = 14;
-  keyLight.shadow.camera.left = -2.4;
-  keyLight.shadow.camera.right = 2.4;
-  keyLight.shadow.camera.top = 2.4;
-  keyLight.shadow.camera.bottom = -2.4;
-  keyLight.shadow.bias = -0.0004;
-  keyLight.shadow.normalBias = 0.015;
+  keyLight.shadow.camera.near = 0.6;
+  keyLight.shadow.camera.far = 13;
+  keyLight.shadow.camera.left = -1.85;
+  keyLight.shadow.camera.right = 1.85;
+  keyLight.shadow.camera.top = 1.85;
+  keyLight.shadow.camera.bottom = -1.85;
+  keyLight.shadow.bias = -0.0003;
+  keyLight.shadow.normalBias = 0.012;
   scene.add(keyLight);
+  scene.add(keyLight.target);
 
-  const rimLight = new THREE.DirectionalLight('#cfe3ff', cfg.rimIntensity);
-  rimLight.position.set(-3.2, 3.4, -3.5);
+  const rimLight = new THREE.DirectionalLight('#cce2ff', cfg.rimIntensity);
+  rimLight.position.set(-3.0, 3.2, -3.4);
   scene.add(rimLight);
 
   const maxAniso = renderer.capabilities.getMaxAnisotropy();
-  let tatamiTex = createTatamiMatTexture(surf.matBase, surf.matSeam, maxAniso);
-  const matGeo = new THREE.CircleGeometry(5.5, 72);
+  let sharedTex: SharedTexturePack | null = initialTextures ?? null;
+  let lastTheme = cfg.theme;
+
+  const floorContacts: THREE.Vector4[] = Array.from({ length: FLOOR_CONTACT_COUNT }, () => new THREE.Vector4(0, 5, 0, 0.01));
+  const uFloorAoEnabled = { value: cfg.contactAo ? 1.0 : 0.0 };
+
+  const matGeo = new THREE.CircleGeometry(5.8, 72);
+  const initialMap = sharedTex ? (cfg.theme === 'dark' ? sharedTex.tatamiDark : sharedTex.tatamiLight) : null;
   const matMaterial = new THREE.MeshStandardMaterial({
-    map: tatamiTex,
-    roughness: 0.92,
+    color: initialMap ? new THREE.Color('#ffffff') : new THREE.Color(surf.matBase),
+    map: initialMap,
+    roughness: 0.90,
     metalness: 0.0,
   });
+  matMaterial.customProgramCacheKey = () => 'gl-v91-tatami-floor-contact-ao';
+  matMaterial.onBeforeCompile = (shader) => {
+    shader.uniforms.uFloorContacts = { value: floorContacts };
+    shader.uniforms.uFloorAoEnabled = uFloorAoEnabled;
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vFloorWorldPos;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>\nvFloorWorldPos = (modelMatrix * vec4(transformed, 1.0)).xyz;`);
+    shader.fragmentShader = shader.fragmentShader
+      .replace(
+        '#include <common>',
+        `#include <common>
+        varying vec3 vFloorWorldPos;
+        uniform vec4 uFloorContacts[${FLOOR_CONTACT_COUNT}];
+        uniform float uFloorAoEnabled;`
+      )
+      .replace(
+        '#include <aomap_fragment>',
+        `#include <aomap_fragment>
+        if (uFloorAoEnabled > 0.5) {
+          float floorOcc = 0.0;
+          for (int i = 0; i < ${FLOOR_CONTACT_COUNT}; i++) {
+            vec4 c = uFloorContacts[i];
+            float h = max(0.0, c.y);
+            if (h < 0.42) {
+              vec2 d = vFloorWorldPos.xz - c.xz;
+              float r = c.w + h * 0.55;
+              float dist2 = dot(d, d);
+              float prox = exp(-dist2 / max(0.0025, r * r * 1.45));
+              float hFade = 1.0 - smoothstep(0.02, 0.42, h);
+              floorOcc += prox * hFade * 0.42;
+            }
+          }
+          float floorAo = clamp(1.0 - floorOcc * 0.68, 0.46, 1.0);
+          reflectedLight.indirectDiffuse *= floorAo;
+          reflectedLight.directDiffuse *= mix(1.0, floorAo, 0.35);
+        }`
+      );
+  };
+
   const matMesh = new THREE.Mesh(matGeo, matMaterial);
   matMesh.rotation.x = -Math.PI / 2;
   matMesh.receiveShadow = true;
   scene.add(matMesh);
 
-  let lastTheme = cfg.theme;
+  const applyMatTheme = (theme: Grapple3DConfig['theme']) => {
+    const nextSurf = THEME_SURFACES[theme];
+    if (sharedTex) {
+      matMaterial.color.set('#ffffff');
+      matMaterial.map = theme === 'dark' ? sharedTex.tatamiDark : sharedTex.tatamiLight;
+    } else {
+      matMaterial.color.set(nextSurf.matBase);
+      matMaterial.map = null;
+    }
+    matMaterial.needsUpdate = true;
+  };
 
   return {
+    maxAnisotropy: maxAniso,
+    get resolvedQuality() {
+      return qTier;
+    },
+    setTextures(textures: SharedTexturePack) {
+      sharedTex = textures;
+      applyMatTheme(lastTheme);
+    },
     updateConfig(next: Grapple3DConfig) {
       const nextSurf = THEME_SURFACES[next.theme];
       scene.environmentIntensity = next.envIntensity;
       scene.background = new THREE.Color(nextSurf.bg);
       keyLight.intensity = next.keyIntensity;
       rimLight.intensity = next.rimIntensity;
+      uFloorAoEnabled.value = next.contactAo ? 1.0 : 0.0;
       if (next.theme !== lastTheme) {
-        tatamiTex.dispose();
-        tatamiTex = createTatamiMatTexture(nextSurf.matBase, nextSurf.matSeam, maxAniso);
-        matMaterial.map = tatamiTex;
-        matMaterial.needsUpdate = true;
         lastTheme = next.theme;
+        applyMatTheme(next.theme);
+      }
+    },
+    updateQuality(nextQ: ResolvedQuality) {
+      qTier = nextQ;
+      const targetRes = nextQ === 'mobile' ? 1024 : 2048;
+      if (keyLight.shadow.mapSize.x !== targetRes) {
+        keyLight.shadow.mapSize.set(targetRes, targetRes);
+        if (keyLight.shadow.map) {
+          keyLight.shadow.map.dispose();
+          keyLight.shadow.map = null;
+        }
+      }
+    },
+    updateFrameContact(frame: DecodedFrame | null, center?: THREE.Vector3) {
+      if (center) {
+        keyLight.target.position.set(center.x, 0, center.z);
+        keyLight.position.set(center.x + 2.4, 5.2, center.z + 2.8);
+      }
+      if (!frame) {
+        floorContacts[0].set(0.13, 0.03, 0.02, 0.12);
+        floorContacts[1].set(-0.13, 0.03, 0.02, 0.12);
+        for (let i = 2; i < FLOOR_CONTACT_COUNT; i++) floorContacts[i].set(0, 5, 0, 0.01);
+        return;
+      }
+      let idx = 0;
+      for (let pi = 0; pi < 2; pi++) {
+        const pl = frame[pi];
+        const hipMidX = 0.5 * (pl.LeftHip.x + pl.RightHip.x);
+        const hipMidY = 0.5 * (pl.LeftHip.y + pl.RightHip.y);
+        const hipMidZ = 0.5 * (pl.LeftHip.z + pl.RightHip.z);
+        floorContacts[idx++].set(pl.Core.x, pl.Core.y, pl.Core.z, 0.22);
+        floorContacts[idx++].set(hipMidX, hipMidY, hipMidZ, 0.21);
+        floorContacts[idx++].set(pl.Head.x, pl.Head.y, pl.Head.z, 0.14);
+        floorContacts[idx++].set(pl.LeftElbow.x, pl.LeftElbow.y, pl.LeftElbow.z, 0.11);
+        floorContacts[idx++].set(pl.RightElbow.x, pl.RightElbow.y, pl.RightElbow.z, 0.11);
+        floorContacts[idx++].set(pl.LeftKnee.x, pl.LeftKnee.y, pl.LeftKnee.z, 0.13);
+        floorContacts[idx++].set(pl.RightKnee.x, pl.RightKnee.y, pl.RightKnee.z, 0.13);
+        floorContacts[idx++].set(pl.LeftAnkle.x, pl.LeftAnkle.y, pl.LeftAnkle.z, 0.11);
+        floorContacts[idx++].set(pl.RightAnkle.x, pl.RightAnkle.y, pl.RightAnkle.z, 0.11);
       }
     },
     dispose() {
-      envTex.dispose();
-      pmrem.dispose();
-      tatamiTex.dispose();
+      scene.remove(hemi, keyLight, keyLight.target, rimLight, matMesh);
+      if (keyLight.shadow.map) {
+        keyLight.shadow.map.dispose();
+        keyLight.shadow.map = null;
+      }
+      scene.environment = null;
+      envRig.dispose();
       matGeo.dispose();
       matMaterial.dispose();
     },
@@ -198,29 +382,20 @@ export function setupStudioLighting(
 }
 
 interface UniformBag {
-  uMicroTex: { value: THREE.DataTexture };
-  uKitMode: { value: number }; // 0 = short pro no-gi, 1 = long sleeves + spats, 2 = clean solid short
+  uKitMode: { value: number };
+  uContactAo: { value: number };
   uSkinColor: { value: THREE.Color };
-  uHairColor: { value: THREE.Color };
-  uBeardStrength: { value: number };
   uSleeveColor: { value: THREE.Color };
   uSpatsColor: { value: THREE.Color };
   uPanelDark: { value: THREE.Color };
   uStripeColor: { value: THREE.Color };
   uAccentColor: { value: THREE.Color };
-}
-
-function segmentCodeFor(segName: string): number {
-  if (segName === 'head') return 1;
-  if (segName === 'neck') return 2;
-  if (segName === 'chest') return 3;
-  if (segName === 'waist') return 4;
-  if (segName === 'pelvis') return 5;
-  if (segName === 'upper_arm_L' || segName === 'upper_arm_R') return 6;
-  if (segName === 'forearm_L' || segName === 'forearm_R') return 7;
-  if (segName === 'thigh_L' || segName === 'shin_L') return 8;
-  if (segName === 'thigh_R' || segName === 'shin_R') return 9;
-  return 0;
+  uOppA: { value: THREE.Vector3[] };
+  uOppB: { value: THREE.Vector3[] };
+  uOppR: { value: number[] };
+  uSelfA: { value: THREE.Vector3[] };
+  uSelfB: { value: THREE.Vector3[] };
+  uSelfR: { value: number[] };
 }
 
 function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
@@ -229,244 +404,188 @@ function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
   return 0.0;
 }
 
-function injectLocalShader(
+function injectSkinnedAthleteShader(
   mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial,
   slot: MaterialSlotName,
-  segCode: number,
   sharedUniforms: UniformBag
 ): void {
-  const cacheKey = `gl-v6-${slot}-${segCode}`;
+  const cacheKey = `gl-v91-skinned-${slot}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
-    shader.uniforms.uMicroTex = sharedUniforms.uMicroTex;
     shader.uniforms.uKitMode = sharedUniforms.uKitMode;
+    shader.uniforms.uContactAo = sharedUniforms.uContactAo;
     shader.uniforms.uSkinColor = sharedUniforms.uSkinColor;
-    shader.uniforms.uHairColor = sharedUniforms.uHairColor;
-    shader.uniforms.uBeardStrength = sharedUniforms.uBeardStrength;
     shader.uniforms.uSleeveColor = sharedUniforms.uSleeveColor;
     shader.uniforms.uSpatsColor = sharedUniforms.uSpatsColor;
     shader.uniforms.uPanelDark = sharedUniforms.uPanelDark;
     shader.uniforms.uStripeColor = sharedUniforms.uStripeColor;
     shader.uniforms.uAccentColor = sharedUniforms.uAccentColor;
-    shader.uniforms.uSegCode = { value: segCode };
+    shader.uniforms.uOppA = sharedUniforms.uOppA;
+    shader.uniforms.uOppB = sharedUniforms.uOppB;
+    shader.uniforms.uOppR = sharedUniforms.uOppR;
+    shader.uniforms.uSelfA = sharedUniforms.uSelfA;
+    shader.uniforms.uSelfB = sharedUniforms.uSelfB;
+    shader.uniforms.uSelfR = sharedUniforms.uSelfR;
 
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
-        varying vec3 vLocalPos;
-        varying vec3 vLocalNorm;`
+        varying vec3 vBindPos;
+        varying vec3 vWorldPosAO;
+        varying vec3 vWorldNormAO;`
+      )
+      .replace(
+        '#include <defaultnormal_vertex>',
+        `#include <defaultnormal_vertex>
+        vWorldNormAO = normalize(mat3(modelMatrix) * objectNormal);`
       )
       .replace(
         '#include <begin_vertex>',
         `#include <begin_vertex>
-        vLocalPos = position;
-        vLocalNorm = normalize(normal);`
+        vBindPos = position;`
+      )
+      .replace(
+        '#include <project_vertex>',
+        `#include <project_vertex>
+        vWorldPosAO = (modelMatrix * vec4(transformed, 1.0)).xyz;`
       );
 
     const commonFrag = `#include <common>
-      varying vec3 vLocalPos;
-      varying vec3 vLocalNorm;
-      uniform sampler2D uMicroTex;
+      varying vec3 vBindPos;
+      varying vec3 vWorldPosAO;
+      varying vec3 vWorldNormAO;
       uniform float uKitMode;
+      uniform float uContactAo;
       uniform vec3 uSkinColor;
-      uniform vec3 uHairColor;
-      uniform float uBeardStrength;
       uniform vec3 uSleeveColor;
       uniform vec3 uSpatsColor;
       uniform vec3 uPanelDark;
       uniform vec3 uStripeColor;
       uniform vec3 uAccentColor;
-      uniform float uSegCode;
+      uniform vec3 uOppA[${OPP_CAP_COUNT}];
+      uniform vec3 uOppB[${OPP_CAP_COUNT}];
+      uniform float uOppR[${OPP_CAP_COUNT}];
+      uniform vec3 uSelfA[2];
+      uniform vec3 uSelfB[2];
+      uniform float uSelfR[2];
 
-      vec4 sampleTriMicro(vec3 p, vec3 n, float freq) {
-        vec3 w = abs(n);
-        w /= max(w.x + w.y + w.z, 0.0001);
-        return texture2D(uMicroTex, p.xy * freq) * w.z
-             + texture2D(uMicroTex, p.zy * freq) * w.x
-             + texture2D(uMicroTex, p.xz * freq) * w.y;
+      float evalCapOcc(vec3 p, vec3 n, vec3 a, vec3 b, float rad, float strength) {
+        if (rad <= 0.001) return 0.0;
+        vec3 ba = b - a;
+        float b2 = dot(ba, ba);
+        float h = b2 > 1e-6 ? clamp(dot(p - a, ba) / b2, 0.0, 1.0) : 0.0;
+        vec3 closest = a + ba * h;
+        vec3 toCap = closest - p;
+        float d = length(toCap);
+        float surfDist = max(0.0, d - rad);
+        if (surfDist >= 0.16) return 0.0;
+        float facing = d > 1e-4 ? clamp(dot(n, toCap / d) * 0.65 + 0.35, 0.0, 1.0) : 0.7;
+        float att = 1.0 - smoothstep(0.0, 0.16, surfDist);
+        return att * att * facing * strength;
+      }
+
+      float computeDualCapsuleAo(vec3 p, vec3 n, vec3 bp) {
+        float occ = 0.0;
+        for (int i = 0; i < ${OPP_CAP_COUNT}; i++) {
+          occ += evalCapOcc(p, n, uOppA[i], uOppB[i], uOppR[i], 0.44);
+        }
+        float isArmExt = smoothstep(0.22, 0.26, abs(bp.x)) * smoothstep(0.70, 0.85, bp.y);
+        float isLegExt = smoothstep(0.62, 0.52, bp.y);
+        float extMask = max(isArmExt, isLegExt);
+        if (extMask > 0.01) {
+          occ += evalCapOcc(p, n, uSelfA[0], uSelfB[0], uSelfR[0], 0.34 * extMask);
+          occ += evalCapOcc(p, n, uSelfA[1], uSelfB[1], uSelfR[1], 0.30 * extMask);
+        }
+        float gProx = 1.0 - smoothstep(0.0, 0.24, p.y);
+        float downFace = clamp(-n.y * 0.75 + 0.25, 0.0, 1.0);
+        occ += gProx * downFace * 0.34;
+        return clamp(1.0 - occ * 0.78, 0.38, 1.0);
       }`;
 
     let colorChunk = '#include <color_fragment>';
-    let roughChunk = '#include <roughnessmap_fragment>';
-    let normChunk = '#include <normal_fragment_maps>';
 
-    if (slot === 'mat_skin') {
+    if (slot === 'mat_arm_lower') {
       colorChunk = `#include <color_fragment>
-        vec4 mSkin = sampleTriMicro(vLocalPos, vLocalNorm, 9.0);
-        diffuseColor.rgb *= (0.97 + 0.06 * mSkin.b);
-        if (uSegCode > 0.5 && uSegCode < 1.5) {
-          // Subtle under-jaw and orbital depth shading
-          float underJaw = smoothstep(-0.04, -0.10, vLocalPos.y) * smoothstep(0.06, -0.02, vLocalPos.z);
-          diffuseColor.rgb *= (1.0 - 0.16 * underJaw);
-
-          float underBrow = exp(-0.5 * pow((vLocalPos.y - 0.004) / 0.011, 2.0))
-                          * smoothstep(0.055, 0.012, abs(vLocalPos.x))
-                          * smoothstep(0.058, 0.082, vLocalPos.z);
-          diffuseColor.rgb *= (1.0 - 0.11 * underBrow);
-
-          // Crisp athletic fade haircut
-          float hl = 0.050 - 0.096 * clamp((-vLocalPos.z + 0.048) / 0.145, 0.0, 1.0);
-          float sideLift = 0.026 * smoothstep(0.048, 0.072, abs(vLocalPos.x)) * smoothstep(-0.032, 0.045, vLocalPos.z);
-          float hairMix = smoothstep(hl + sideLift - 0.009, hl + sideLift + 0.012, vLocalPos.y);
-          vec3 hairCol = uHairColor * (0.85 + 0.30 * mSkin.a);
-          diffuseColor.rgb = mix(diffuseColor.rgb, hairCol, hairMix);
-
-          // Refined masculine eyebrows
-          float browArch = 0.022 + 0.004 * exp(-0.5 * pow((abs(vLocalPos.x) / 0.073 - 0.32) / 0.22, 2.0));
-          float eb = exp(-0.5 * pow((vLocalPos.y - browArch) / 0.0038, 2.0))
-                   * smoothstep(0.009, 0.015, abs(vLocalPos.x))
-                   * smoothstep(0.049, 0.037, abs(vLocalPos.x))
-                   * smoothstep(0.066, 0.080, vLocalPos.z);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uHairColor, eb * 0.48);
-
-          // Subtle lash/eye crease line for focused gaze without uncanny eyeballs
-          float eyeCrease = exp(-0.5 * pow((vLocalPos.y - 0.0055) / 0.0024, 2.0))
-                          * exp(-0.5 * pow((abs(vLocalPos.x) - 0.026) / 0.0095, 2.0))
-                          * smoothstep(0.068, 0.082, vLocalPos.z);
-          diffuseColor.rgb = mix(diffuseColor.rgb, uHairColor * 0.85, eyeCrease * 0.36);
-
-          // Subtle natural lip tone
-          float lipZone = exp(-0.5 * pow((vLocalPos.y + 0.058) / 0.0065, 2.0))
-                        * exp(-0.5 * pow(vLocalPos.x / 0.018, 2.0))
-                        * smoothstep(0.072, 0.088, vLocalPos.z);
-          diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(0.92, 0.78, 0.76), lipZone * 0.32);
-
-          // Athlete beard/stubble fade on jaw, chin & upper lip (distinguishes Red vs Blue instantly!)
-          if (uBeardStrength > 0.01) {
-            float jawBeard = smoothstep(-0.022, -0.055, vLocalPos.y)
-                           * smoothstep(-0.018, 0.030, vLocalPos.z)
-                           * smoothstep(0.074, 0.058, abs(vLocalPos.x));
-            float mustache = exp(-0.5 * pow((vLocalPos.y + 0.045) / 0.007, 2.0))
-                           * exp(-0.5 * pow(vLocalPos.x / 0.025, 2.0))
-                           * smoothstep(0.068, 0.084, vLocalPos.z);
-            float mouthClear = 1.0 - lipZone * 0.85;
-            float bMask = clamp(max(jawBeard * 0.85, mustache), 0.0, 1.0) * mouthClear * uBeardStrength;
-            diffuseColor.rgb = mix(diffuseColor.rgb, uHairColor * (0.90 + 0.20 * mSkin.a), bMask);
-          }
-        }`;
-      roughChunk = `#include <roughnessmap_fragment>
-        vec4 mSkinR = sampleTriMicro(vLocalPos, vLocalNorm, 9.0);
-        roughnessFactor = clamp(roughnessFactor + (mSkinR.b - 0.5) * 0.08, 0.58, 0.74);
-        if (uSegCode > 0.5 && uSegCode < 1.5) {
-          float hlR = 0.050 - 0.096 * clamp((-vLocalPos.z + 0.048) / 0.145, 0.0, 1.0);
-          float slR = 0.026 * smoothstep(0.048, 0.072, abs(vLocalPos.x)) * smoothstep(-0.032, 0.045, vLocalPos.z);
-          float hairR = smoothstep(hlR + slR - 0.009, hlR + slR + 0.012, vLocalPos.y);
-          roughnessFactor = mix(roughnessFactor, 0.90, hairR);
-        }`;
-    } else if (slot === 'mat_arm_lower') {
-      // Bare muscular forearm/elbow in Short/Clean modes; athletic rashguard sleeve in Long mode!
-      colorChunk = `#include <color_fragment>
-        vec4 mArm = sampleTriMicro(vLocalPos, vLocalNorm, 14.0);
         if (uKitMode > 0.5 && uKitMode < 1.5) {
-          diffuseColor.rgb = uSleeveColor * (0.96 + 0.08 * mArm.r);
-          if (uSegCode > 6.5 && uSegCode < 7.5) {
-            float cuff = smoothstep(0.194, 0.208, vLocalPos.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, cuff * 0.80);
-          }
+          diffuseColor.rgb = uSleeveColor;
+          float wristCuff = smoothstep(1.005, 0.990, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, wristCuff * 0.80);
         } else {
-          diffuseColor.rgb = uSkinColor * (0.97 + 0.06 * mArm.b);
-        }`;
-      roughChunk = `#include <roughnessmap_fragment>
-        vec4 mArmR = sampleTriMicro(vLocalPos, vLocalNorm, 14.0);
-        if (uKitMode > 0.5 && uKitMode < 1.5) {
-          roughnessFactor = clamp(roughnessFactor + (mArmR.r - 0.5) * 0.14, 0.64, 0.86);
-        } else {
-          roughnessFactor = clamp(0.66 + (mArmR.b - 0.5) * 0.08, 0.58, 0.74);
+          diffuseColor.rgb = uSkinColor;
         }`;
     } else if (slot === 'mat_leg_lower') {
-      // Bare muscular knees/calves/shins in Short/Clean modes; compression spats in Long mode!
       colorChunk = `#include <color_fragment>
-        vec4 mLeg = sampleTriMicro(vLocalPos, vLocalNorm, 14.0);
         if (uKitMode > 0.5 && uKitMode < 1.5) {
-          diffuseColor.rgb = uSpatsColor * (0.96 + 0.08 * mLeg.r);
-          if (uSegCode > 7.5) {
-            float outerX = (uSegCode < 8.5) ? -vLocalPos.x : vLocalPos.x;
-            float legStr = smoothstep(0.036, 0.042, outerX);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, legStr * 0.65);
-          }
+          diffuseColor.rgb = uSpatsColor;
+          float legStr = smoothstep(0.156, 0.166, abs(vBindPos.x)) * smoothstep(0.10, 0.15, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, legStr * 0.65);
+          float ankleCuff = smoothstep(0.130, 0.112, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, ankleCuff * 0.72);
         } else {
-          diffuseColor.rgb = uSkinColor * (0.97 + 0.06 * mLeg.b);
-        }`;
-      roughChunk = `#include <roughnessmap_fragment>
-        vec4 mLegR = sampleTriMicro(vLocalPos, vLocalNorm, 14.0);
-        if (uKitMode > 0.5 && uKitMode < 1.5) {
-          roughnessFactor = clamp(roughnessFactor + (mLegR.r - 0.5) * 0.12, 0.62, 0.86);
-        } else {
-          roughnessFactor = clamp(0.66 + (mLegR.b - 0.5) * 0.08, 0.58, 0.74);
+          diffuseColor.rgb = uSkinColor;
         }`;
     } else if (slot === 'mat_rashguard') {
       colorChunk = `#include <color_fragment>
-        vec4 mLy = sampleTriMicro(vLocalPos, vLocalNorm, 20.0);
-        diffuseColor.rgb *= (0.96 + 0.08 * mLy.r);
         if (uKitMode < 1.5) {
-          if (uSegCode > 1.5 && uSegCode < 2.5) {
-            diffuseColor.rgb = uPanelDark * (0.96 + 0.08 * mLy.r);
-          } else if (uSegCode > 2.5 && uSegCode < 3.5) {
-            float sideP = smoothstep(0.118, 0.156, abs(vLocalPos.x));
-            diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, sideP * 0.68);
-            float raglanLine = abs(vLocalPos.x) + 0.65 * (vLocalPos.y - 0.220) - 0.148;
-            float raglanMask = smoothstep(-0.006, 0.008, raglanLine);
-            float flatlock = exp(-0.5 * pow(raglanLine / 0.0032, 2.0));
-            float mainBand = smoothstep(0.194, 0.198, vLocalPos.y) * smoothstep(0.228, 0.224, vLocalPos.y) * (1.0 - raglanMask);
-            float accentBand = smoothstep(0.183, 0.187, vLocalPos.y) * smoothstep(0.196, 0.192, vLocalPos.y) * (1.0 - raglanMask);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, accentBand * 0.88);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, mainBand * 0.94);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uSleeveColor * (0.96 + 0.08 * mLy.r), raglanMask);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, flatlock * 0.34);
-          } else if (uSegCode > 3.5 && uSegCode < 4.5) {
-            float sideW = smoothstep(0.102, 0.136, abs(vLocalPos.x));
-            float lowHem = smoothstep(0.115, 0.085, vLocalPos.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, clamp(sideW * 0.68 + lowHem * 0.45, 0.0, 0.78));
-          } else if (uSegCode > 5.5 && uSegCode < 6.5) {
-            // Exact 100% seamless raglan sleeve color + crisp short-sleeve hem stripe
-            diffuseColor.rgb = uSleeveColor * (0.96 + 0.08 * mLy.r);
-            float armBand = smoothstep(0.132, 0.136, vLocalPos.y) * smoothstep(0.153, 0.149, vLocalPos.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, armBand * 0.90);
-          }
+          float isCollar = smoothstep(1.532, 1.540, vBindPos.y);
+          float raglanLine = abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168;
+          float raglanMask = smoothstep(-0.006, 0.008, raglanLine);
+          float flatlock = exp(-0.5 * pow(raglanLine / 0.0030, 2.0)) * (1.0 - isCollar);
+
+          float sideP = smoothstep(0.114, 0.152, abs(vBindPos.x)) * smoothstep(1.40, 1.35, vBindPos.y) * (1.0 - raglanMask);
+          float lowHem = smoothstep(1.052, 1.028, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, clamp(sideP * 0.68 + lowHem * 0.45, 0.0, 0.78));
+
+          float mainBand = smoothstep(1.358, 1.362, vBindPos.y) * smoothstep(1.394, 1.390, vBindPos.y) * (1.0 - raglanMask);
+          float accentBand = smoothstep(1.347, 1.351, vBindPos.y) * smoothstep(1.360, 1.356, vBindPos.y) * (1.0 - raglanMask);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, accentBand * 0.88);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, mainBand * 0.94);
+
+          // Perpendicular arm-axis stripe aligned cleanly with short-sleeve hem
+          vec3 sleeveCol = uSleeveColor;
+          float sArm = dot(vec3(abs(vBindPos.x) - 0.168, vBindPos.y - 1.460, vBindPos.z), vec3(0.370, -0.929, 0.0));
+          float armBand = smoothstep(0.185, 0.195, abs(vBindPos.x))
+                        * smoothstep(0.128, 0.132, sArm)
+                        * smoothstep(0.149, 0.145, sArm);
+          sleeveCol = mix(sleeveCol, uStripeColor, armBand * 0.90);
+          diffuseColor.rgb = mix(diffuseColor.rgb, sleeveCol, raglanMask);
+
+          diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, flatlock * 0.36);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, isCollar);
         } else {
-          // Clean minimalist solid kit
-          if (uSegCode > 1.5 && uSegCode < 2.5) {
-            diffuseColor.rgb = uPanelDark * (0.96 + 0.08 * mLy.r);
-          }
+          float isCollarClean = smoothstep(1.532, 1.540, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, isCollarClean);
         }`;
-      roughChunk = `#include <roughnessmap_fragment>
-        vec4 mLyR = sampleTriMicro(vLocalPos, vLocalNorm, 20.0);
-        roughnessFactor = clamp(roughnessFactor + (mLyR.r - 0.5) * 0.14, 0.64, 0.86);`;
-      normChunk = `#include <normal_fragment_maps>
-        float lyH = sampleTriMicro(vLocalPos, vLocalNorm, 24.0).r;
-        vec3 dLy = vec3(dFdx(lyH), dFdy(lyH), 0.0);
-        normal = normalize(normal - dLy * 0.36);`;
     } else if (slot === 'mat_shorts') {
       colorChunk = `#include <color_fragment>
-        vec4 mRip = sampleTriMicro(vLocalPos, vLocalNorm, 15.0);
-        diffuseColor.rgb *= (0.95 + 0.10 * mRip.g);
         if (uKitMode < 1.5) {
-          if (uSegCode > 4.5 && uSegCode < 5.5) {
-            float wb = smoothstep(0.072, 0.076, vLocalPos.y) * smoothstep(0.098, 0.094, vLocalPos.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, wb * 0.78);
-          } else if (uSegCode > 7.5) {
-            float outerX = (uSegCode < 8.5) ? -vLocalPos.x : vLocalPos.x;
-            float sideStr = smoothstep(0.058, 0.064, outerX) * smoothstep(0.252, 0.240, vLocalPos.y);
-            float hemTrim = smoothstep(0.232, 0.250, vLocalPos.y);
-            diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, sideStr * 0.75);
-            diffuseColor.rgb *= (1.0 - hemTrim * 0.24);
-          }
+          float wb = smoothstep(0.990, 0.994, vBindPos.y) * smoothstep(1.020, 1.016, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, wb * 0.78);
+          float fly = smoothstep(0.018, 0.012, abs(vBindPos.x)) * smoothstep(0.055, 0.065, vBindPos.z)
+                    * smoothstep(1.016, 1.000, vBindPos.y) * smoothstep(0.895, 0.910, vBindPos.y);
+          diffuseColor.rgb *= (1.0 - fly * 0.22);
+          float sideStr = smoothstep(0.174, 0.184, abs(vBindPos.x))
+                        * smoothstep(0.935, 0.910, vBindPos.y)
+                        * smoothstep(0.672, 0.684, vBindPos.y);
+          float hemTrim = smoothstep(0.688, 0.668, vBindPos.y);
+          diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, sideStr * 0.76);
+          diffuseColor.rgb *= (1.0 - hemTrim * 0.24);
         }`;
-      roughChunk = `#include <roughnessmap_fragment>
-        vec4 mRipR = sampleTriMicro(vLocalPos, vLocalNorm, 15.0);
-        roughnessFactor = clamp(roughnessFactor + (mRipR.g - 0.5) * 0.12, 0.80, 0.96);`;
-      normChunk = `#include <normal_fragment_maps>
-        float ripH = sampleTriMicro(vLocalPos, vLocalNorm, 17.0).g;
-        vec3 dRip = vec3(dFdx(ripH), dFdy(ripH), 0.0);
-        normal = normalize(normal - dRip * 0.45);`;
     }
+
+    const aoChunk = `#include <aomap_fragment>
+      if (uContactAo > 0.5) {
+        float capAo = computeDualCapsuleAo(vWorldPosAO, normalize(vWorldNormAO), vBindPos);
+        reflectedLight.indirectDiffuse *= capAo;
+        reflectedLight.indirectSpecular *= mix(1.0, capAo, 0.72);
+        reflectedLight.directDiffuse *= mix(1.0, capAo, 0.34);
+      }`;
 
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', commonFrag)
       .replace('#include <color_fragment>', colorChunk)
-      .replace('#include <roughnessmap_fragment>', roughChunk)
-      .replace('#include <normal_fragment_maps>', normChunk);
+      .replace('#include <aomap_fragment>', aoChunk);
   };
 }
 
@@ -474,6 +593,7 @@ export interface FighterRigInstance {
   group: THREE.Group;
   applyPose: (pose: SolvedPlayerPose) => void;
   applyRestPose: () => void;
+  updateAoCapsules: (selfPl: PlayerJoints | null, oppPl: PlayerJoints | null, thicknessScale?: number) => void;
   setDebugAxes: (visible: boolean) => void;
   updateConfig: (cfg: Grapple3DConfig) => void;
   dispose: () => void;
@@ -485,129 +605,212 @@ export function createFighterRig(
   cfg: Grapple3DConfig
 ): FighterRigInstance {
   const pal: PlayerPalette = cfg.players[playerIndex];
-  const microTex = createFabricMicroTexture();
+  const tex = asset.textures;
+  const faceMap = playerIndex === 0 ? tex.faceP0Albedo : tex.faceP1Albedo;
+  const faceRough = playerIndex === 0 ? tex.faceP0Rough : tex.faceP1Rough;
+
+  const oppA = Array.from({ length: OPP_CAP_COUNT }, () => new THREE.Vector3(0, -10, 0));
+  const oppB = Array.from({ length: OPP_CAP_COUNT }, () => new THREE.Vector3(0, -10, 0));
+  const oppR = new Array<number>(OPP_CAP_COUNT).fill(0);
+  const selfA = [new THREE.Vector3(0, -10, 0), new THREE.Vector3(0, -10, 0)];
+  const selfB = [new THREE.Vector3(0, -10, 0), new THREE.Vector3(0, -10, 0)];
+  const selfR = [0, 0];
 
   const sharedUniforms: UniformBag = {
-    uMicroTex: { value: microTex },
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
+    uContactAo: { value: cfg.contactAo ? 1.0 : 0.0 },
     uSkinColor: { value: new THREE.Color(pal.skin) },
-    uHairColor: { value: new THREE.Color(pal.hair) },
-    uBeardStrength: { value: pal.beardStrength },
     uSleeveColor: { value: new THREE.Color(pal.sleeve) },
     uSpatsColor: { value: new THREE.Color(pal.spats) },
     uPanelDark: { value: new THREE.Color(pal.panelDark) },
     uStripeColor: { value: new THREE.Color(pal.stripe) },
     uAccentColor: { value: new THREE.Color(pal.accent) },
+    uOppA: { value: oppA },
+    uOppB: { value: oppB },
+    uOppR: { value: oppR },
+    uSelfA: { value: selfA },
+    uSelfB: { value: selfB },
+    uSelfR: { value: selfR },
   };
 
   const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial; slot: MaterialSlotName }> = [];
-  const matCache = new Map<string, THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>();
+  const matCache = new Map<MaterialSlotName, THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial>();
 
-  const getMaterial = (slot: MaterialSlotName, segName: string) => {
-    const code = segmentCodeFor(segName);
-    const key = `${slot}:${code}`;
-    const existing = matCache.get(key);
+  const getMaterial = (slot: MaterialSlotName) => {
+    const existing = matCache.get(slot);
     if (existing) return existing;
 
     let mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial;
-    if (slot === 'mat_rashguard') {
+    if (slot === 'mat_head') {
+      mat = new THREE.MeshPhysicalMaterial({
+        color: new THREE.Color('#ffffff'),
+        map: faceMap,
+        roughnessMap: faceRough,
+        normalMap: tex.skinNormal,
+        normalScale: new THREE.Vector2(0.16, 0.16),
+        roughness: 1.0,
+        metalness: 0.0,
+        sheen: 0.14,
+        sheenRoughness: 0.78,
+        sheenColor: new THREE.Color('#d88c6a'),
+        emissive: new THREE.Color('#1a0804'),
+        emissiveIntensity: 0.52,
+        vertexColors: true,
+      });
+    } else if (slot === 'mat_rashguard') {
       mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.rashguard),
+        normalMap: tex.lycraNormal,
+        normalScale: new THREE.Vector2(0.28, 0.28),
         roughness: Math.min(0.88, Math.max(0.64, cfg.roughness)),
         metalness: 0.01,
         sheen: 0.24,
         sheenRoughness: 0.68,
         sheenColor: new THREE.Color(pal.accent),
+        vertexColors: true,
       });
     } else if (slot === 'mat_shorts') {
       mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(pal.shorts),
+        normalMap: tex.ripstopNormal,
+        normalScale: new THREE.Vector2(0.36, 0.36),
         roughness: Math.min(0.96, Math.max(0.78, cfg.roughness + 0.10)),
         metalness: 0.0,
+        vertexColors: true,
       });
     } else if (slot === 'mat_arm_lower' || slot === 'mat_leg_lower' || slot === 'mat_skin') {
+      const isFabric = cfg.kitStyle === 'long' && (slot === 'mat_arm_lower' || slot === 'mat_leg_lower');
       mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.skin),
-        roughness: 0.66,
+        normalMap: isFabric ? tex.lycraNormal : tex.skinNormal,
+        normalScale: new THREE.Vector2(0.20, 0.20),
+        roughness: isFabric ? 0.76 : 0.65,
         metalness: 0.0,
         sheen: 0.14,
         sheenRoughness: 0.76,
         sheenColor: new THREE.Color('#d88c6a'),
+        emissive: new THREE.Color('#1a0804'),
+        emissiveIntensity: isFabric ? 0.0 : 0.48,
+        vertexColors: true,
       });
     } else if (slot === 'mat_palm') {
       mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(pal.palm),
+        normalMap: tex.skinNormal,
+        normalScale: new THREE.Vector2(0.18, 0.18),
         roughness: 0.68,
         metalness: 0.0,
+        emissive: new THREE.Color('#1a0905'),
+        emissiveIntensity: 0.44,
+        vertexColors: true,
       });
     } else {
       mat = new THREE.MeshStandardMaterial({
         color: new THREE.Color(pal.sole),
+        normalMap: tex.skinNormal,
+        normalScale: new THREE.Vector2(0.24, 0.24),
         roughness: 0.80,
         metalness: 0.0,
+        vertexColors: true,
       });
     }
 
-    if (slot !== 'mat_palm' && slot !== 'mat_sole') {
-      injectLocalShader(mat, slot, code, sharedUniforms);
-    }
-
-    matCache.set(key, mat);
+    injectSkinnedAthleteShader(mat, slot, sharedUniforms);
+    matCache.set(slot, mat);
     createdMaterials.push({ mat, slot });
     return mat;
   };
 
-  const group = new THREE.Group();
-  const segments: Record<string, THREE.Object3D> = {};
+  const group = SkeletonUtils.clone(asset.templateRoot) as THREE.Group;
+  const bonesByName: Record<string, THREE.Object3D> = {};
   const axesHelpers: THREE.AxesHelper[] = [];
 
-  for (const child of asset.templateRoot.children) {
-    const segClone = child.clone(true);
-    segClone.traverse((obj) => {
-      if (obj instanceof THREE.Mesh) {
-        obj.castShadow = true;
-        obj.receiveShadow = false;
-        const origMat = obj.material as THREE.Material | THREE.Material[];
-        if (Array.isArray(origMat)) {
-          obj.material = origMat.map((m) => getMaterial((m.name as MaterialSlotName) || 'mat_skin', child.name));
-        } else {
-          obj.material = getMaterial((origMat?.name as MaterialSlotName) || 'mat_skin', child.name);
-        }
+  group.traverse((obj) => {
+    if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Mesh) {
+      obj.castShadow = true;
+      obj.receiveShadow = false;
+      obj.frustumCulled = false;
+      const origMat = obj.material as THREE.Material | THREE.Material[];
+      if (Array.isArray(origMat)) {
+        obj.material = origMat.map((m) => getMaterial((m.name as MaterialSlotName) || 'mat_skin'));
+      } else {
+        obj.material = getMaterial((origMat?.name as MaterialSlotName) || 'mat_skin');
       }
-    });
-    if (AXES_SEGMENTS.has(child.name)) {
-      const axes = new THREE.AxesHelper(0.14);
-      axes.visible = false;
-      segClone.add(axes);
-      axesHelpers.push(axes);
     }
-    segments[child.name] = segClone;
-    group.add(segClone);
-  }
+    if (obj.name && obj.name in asset.meta.segments) {
+      bonesByName[obj.name] = obj;
+      if (AXES_BONES.has(obj.name)) {
+        const axes = new THREE.AxesHelper(0.14);
+        axes.visible = false;
+        obj.add(axes);
+        axesHelpers.push(axes);
+      }
+    }
+  });
 
   return {
     group,
     applyPose(pose: SolvedPlayerPose) {
       for (const [name, tf] of Object.entries(pose)) {
-        const obj = segments[name];
-        if (!obj) continue;
-        obj.position.copy(tf.position);
-        obj.quaternion.copy(tf.quaternion);
-        obj.scale.copy(tf.scale);
+        const bone = bonesByName[name];
+        if (!bone) continue;
+        bone.position.copy(tf.position);
+        bone.quaternion.copy(tf.quaternion);
+        bone.scale.copy(tf.scale);
       }
     },
     applyRestPose() {
       for (const [name, info] of Object.entries(asset.meta.segments)) {
-        const obj = segments[name];
-        if (!obj) continue;
-        obj.position.set(info.restPosition[0], info.restPosition[1], info.restPosition[2]);
-        obj.quaternion.set(
+        const bone = bonesByName[name];
+        if (!bone) continue;
+        bone.position.set(info.restPosition[0], info.restPosition[1], info.restPosition[2]);
+        bone.quaternion.set(
           info.restQuaternionXYZW[0],
           info.restQuaternionXYZW[1],
           info.restQuaternionXYZW[2],
           info.restQuaternionXYZW[3]
         );
-        obj.scale.set(1, 1, 1);
+        bone.scale.set(1, 1, 1);
+      }
+    },
+    updateAoCapsules(selfPl: PlayerJoints | null, oppPl: PlayerJoints | null, s = 0.92) {
+      if (!oppPl) {
+        for (let i = 0; i < OPP_CAP_COUNT; i++) oppR[i] = 0;
+      } else {
+        const setCap = (idx: number, a: THREE.Vector3, b: THREE.Vector3, r: number) => {
+          oppA[idx].copy(a);
+          oppB[idx].copy(b);
+          oppR[idx] = r;
+        };
+        const hipMidX = 0.5 * (oppPl.LeftHip.x + oppPl.RightHip.x);
+        const hipMidY = 0.5 * (oppPl.LeftHip.y + oppPl.RightHip.y);
+        const hipMidZ = 0.5 * (oppPl.LeftHip.z + oppPl.RightHip.z);
+        setCap(0, oppPl.Core, oppPl.Neck, 0.115 * s);
+        setCap(1, oppPl.LeftHip, oppPl.RightHip, 0.105 * s);
+        setCap(2, oppPl.Head, oppPl.Head, 0.095);
+        setCap(3, oppPl.LeftShoulder, oppPl.LeftElbow, 0.056 * s);
+        setCap(4, oppPl.RightShoulder, oppPl.RightElbow, 0.056 * s);
+        setCap(5, oppPl.LeftElbow, oppPl.LeftWrist, 0.044 * s);
+        setCap(6, oppPl.RightElbow, oppPl.RightWrist, 0.044 * s);
+        setCap(7, oppPl.LeftHip, oppPl.LeftKnee, 0.082 * s);
+        setCap(8, oppPl.RightHip, oppPl.RightKnee, 0.082 * s);
+        setCap(9, oppPl.LeftKnee, oppPl.LeftAnkle, 0.054 * s);
+        setCap(10, oppPl.RightKnee, oppPl.RightAnkle, 0.054 * s);
+        oppA[11].set(hipMidX, hipMidY, hipMidZ);
+        oppB[11].copy(oppPl.Core);
+        oppR[11] = 0.105 * s;
+      }
+
+      if (!selfPl) {
+        selfR[0] = 0;
+        selfR[1] = 0;
+      } else {
+        selfA[0].copy(selfPl.Core);
+        selfB[0].copy(selfPl.Neck);
+        selfR[0] = 0.112 * s;
+        selfA[1].copy(selfPl.LeftHip);
+        selfB[1].copy(selfPl.RightHip);
+        selfR[1] = 0.102 * s;
       }
     },
     setDebugAxes(visible: boolean) {
@@ -615,10 +818,10 @@ export function createFighterRig(
     },
     updateConfig(nextCfg: Grapple3DConfig) {
       const np = nextCfg.players[playerIndex];
+      const isLong = nextCfg.kitStyle === 'long';
       sharedUniforms.uKitMode.value = kitModeToFloat(nextCfg.kitStyle);
+      sharedUniforms.uContactAo.value = nextCfg.contactAo ? 1.0 : 0.0;
       sharedUniforms.uSkinColor.value.set(np.skin);
-      sharedUniforms.uHairColor.value.set(np.hair);
-      sharedUniforms.uBeardStrength.value = np.beardStrength;
       sharedUniforms.uSleeveColor.value.set(np.sleeve);
       sharedUniforms.uSpatsColor.value.set(np.spats);
       sharedUniforms.uPanelDark.value.set(np.panelDark);
@@ -632,7 +835,13 @@ export function createFighterRig(
         } else if (slot === 'mat_shorts') {
           mat.color.set(np.shorts);
           mat.roughness = Math.min(0.96, Math.max(0.78, nextCfg.roughness + 0.10));
-        } else if (slot === 'mat_skin' || slot === 'mat_arm_lower' || slot === 'mat_leg_lower') {
+        } else if (slot === 'mat_arm_lower' || slot === 'mat_leg_lower') {
+          mat.color.set(np.skin);
+          mat.normalMap = isLong ? tex.lycraNormal : tex.skinNormal;
+          mat.roughness = isLong ? Math.min(0.88, Math.max(0.64, nextCfg.roughness)) : 0.65;
+          mat.emissiveIntensity = isLong ? 0.0 : 0.48;
+          mat.needsUpdate = true;
+        } else if (slot === 'mat_skin') {
           mat.color.set(np.skin);
         } else if (slot === 'mat_palm') {
           mat.color.set(np.palm);
@@ -643,7 +852,14 @@ export function createFighterRig(
     },
     dispose() {
       for (const { mat } of createdMaterials) mat.dispose();
-      microTex.dispose();
+      for (const a of axesHelpers) {
+        a.parent?.remove(a);
+        a.geometry.dispose();
+        const m = a.material as THREE.Material | THREE.Material[];
+        if (Array.isArray(m)) m.forEach((x) => x.dispose());
+        else m.dispose();
+      }
+      // Shared textures belong to assetCache so both rigs share GPU memory safely
     },
   };
 }

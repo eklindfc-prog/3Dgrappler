@@ -38,57 +38,100 @@ const INV_MASS: Record<ActiveJoint, number> = {
 };
 
 interface CapsuleSpec {
-  name: string;
   a: ActiveJoint;
   b: ActiveJoint;
   radius: number;
   isChest: boolean;
 }
 
-function makeCapsules(s: number): CapsuleSpec[] {
-  return [
-    { name: 'chest', a: 'Core', b: 'Neck', radius: 0.105 * s, isChest: true },
-    { name: 'rib_L', a: 'Core', b: 'LeftShoulder', radius: 0.092 * s, isChest: true },
-    { name: 'rib_R', a: 'Core', b: 'RightShoulder', radius: 0.092 * s, isChest: true },
-    { name: 'pelvis', a: 'LeftHip', b: 'RightHip', radius: 0.096 * s, isChest: false },
-    { name: 'head', a: 'Head', b: 'Head', radius: 0.090, isChest: false },
-    { name: 'upper_arm_L', a: 'LeftShoulder', b: 'LeftElbow', radius: 0.050 * s, isChest: false },
-    { name: 'upper_arm_R', a: 'RightShoulder', b: 'RightElbow', radius: 0.050 * s, isChest: false },
-    { name: 'forearm_L', a: 'LeftElbow', b: 'LeftWrist', radius: 0.039 * s, isChest: false },
-    { name: 'forearm_R', a: 'RightElbow', b: 'RightWrist', radius: 0.039 * s, isChest: false },
-    { name: 'thigh_L', a: 'LeftHip', b: 'LeftKnee', radius: 0.076 * s, isChest: false },
-    { name: 'thigh_R', a: 'RightHip', b: 'RightKnee', radius: 0.076 * s, isChest: false },
-    { name: 'shin_L', a: 'LeftKnee', b: 'LeftAnkle', radius: 0.049 * s, isChest: false },
-    { name: 'shin_R', a: 'RightKnee', b: 'RightAnkle', radius: 0.049 * s, isChest: false },
-    { name: 'foot_L', a: 'LeftAnkle', b: 'LeftToe', radius: 0.032, isChest: false },
-    { name: 'foot_R', a: 'RightAnkle', b: 'RightToe', radius: 0.032, isChest: false },
+const CAPSULE_CACHE = new Map<number, CapsuleSpec[]>();
+function getCapsules(s: number): CapsuleSpec[] {
+  const key = Math.round(s * 1000);
+  const existing = CAPSULE_CACHE.get(key);
+  if (existing) return existing;
+  const specs: CapsuleSpec[] = [
+    { a: 'Core', b: 'Neck', radius: 0.105 * s, isChest: true },
+    { a: 'Core', b: 'LeftShoulder', radius: 0.092 * s, isChest: true },
+    { a: 'Core', b: 'RightShoulder', radius: 0.092 * s, isChest: true },
+    { a: 'LeftHip', b: 'RightHip', radius: 0.096 * s, isChest: false },
+    { a: 'Head', b: 'Head', radius: 0.090, isChest: false },
+    { a: 'LeftShoulder', b: 'LeftElbow', radius: 0.050 * s, isChest: false },
+    { a: 'RightShoulder', b: 'RightElbow', radius: 0.050 * s, isChest: false },
+    { a: 'LeftElbow', b: 'LeftWrist', radius: 0.039 * s, isChest: false },
+    { a: 'RightElbow', b: 'RightWrist', radius: 0.039 * s, isChest: false },
+    { a: 'LeftHip', b: 'LeftKnee', radius: 0.076 * s, isChest: false },
+    { a: 'RightHip', b: 'RightKnee', radius: 0.076 * s, isChest: false },
+    { a: 'LeftKnee', b: 'LeftAnkle', radius: 0.049 * s, isChest: false },
+    { a: 'RightKnee', b: 'RightAnkle', radius: 0.049 * s, isChest: false },
+    { a: 'LeftAnkle', b: 'LeftToe', radius: 0.032, isChest: false },
+    { a: 'RightAnkle', b: 'RightToe', radius: 0.032, isChest: false },
   ];
+  CAPSULE_CACHE.set(key, specs);
+  return specs;
 }
+
+// Reusable module-level scratch vectors & accumulators (ZERO GC allocations inside solver loops!)
+const _u = new THREE.Vector3();
+const _v = new THREE.Vector3();
+const _w = new THREE.Vector3();
+const _pa = new THREE.Vector3();
+const _pb = new THREE.Vector3();
+const _diff = new THREE.Vector3();
+const _rawN = new THREE.Vector3();
+const _bias = new THREE.Vector3();
+const _nAb = new THREE.Vector3();
+const _dv = new THREE.Vector3();
+const _delta = new THREE.Vector3();
+const _yc = new THREE.Vector3();
+const _xs = new THREE.Vector3();
+const _upFb = new THREE.Vector3(0, 1, 0);
+const _zFwd: [THREE.Vector3, THREE.Vector3] = [new THREE.Vector3(), new THREE.Vector3()];
+const _vOrigFoot = new THREE.Vector3();
+const _vNewFoot = new THREE.Vector3();
+const _heelOffset = new THREE.Vector3();
+const _qFootRot = new THREE.Quaternion();
+const _dw = new THREE.Vector3();
+
+const _acc: [Record<ActiveJoint, THREE.Vector3>, Record<ActiveJoint, THREE.Vector3>] = [
+  Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, new THREE.Vector3()])) as Record<ActiveJoint, THREE.Vector3>,
+  Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, new THREE.Vector3()])) as Record<ActiveJoint, THREE.Vector3>,
+];
+const _wt: [Record<ActiveJoint, number>, Record<ActiveJoint, number>] = [
+  Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, 0])) as Record<ActiveJoint, number>,
+  Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, 0])) as Record<ActiveJoint, number>,
+];
+const _ba = Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, new THREE.Vector3()])) as Record<ActiveJoint, THREE.Vector3>;
+const _bc = Object.fromEntries(ACTIVE_JOINTS.map((k) => [k, 0])) as Record<ActiveJoint, number>;
+const _origLens: [number[], number[]] = [
+  new Array(BONE_CONSTRAINTS.length).fill(0),
+  new Array(BONE_CONSTRAINTS.length).fill(0),
+];
 
 function smoothstep(e0: number, e1: number, x: number): number {
   const t = Math.max(0, Math.min(1, (x - e0) / (e1 - e0)));
   return t * t * (3 - 2 * t);
 }
 
-function safeUnit(v: THREE.Vector3, fb: THREE.Vector3): THREE.Vector3 {
-  const l = v.length();
-  return l > 1e-8 ? v.clone().divideScalar(l) : fb.clone();
+function safeUnitInto(out: THREE.Vector3, fbX: number, fbY: number, fbZ: number): THREE.Vector3 {
+  const l = out.length();
+  if (l > 1e-8) return out.divideScalar(l);
+  return out.set(fbX, fbY, fbZ);
 }
 
-function segSegClosest(
+function segSegClosestScratch(
   a0: THREE.Vector3,
   a1: THREE.Vector3,
   b0: THREE.Vector3,
   b1: THREE.Vector3
-): { pa: THREE.Vector3; pb: THREE.Vector3; sc: number; tc: number } {
-  const u = a1.clone().sub(a0);
-  const v = b1.clone().sub(b0);
-  const w = a0.clone().sub(b0);
-  const a = u.dot(u);
-  const b = u.dot(v);
-  const c = v.dot(v);
-  const d = u.dot(w);
-  const e = v.dot(w);
+): { sc: number; tc: number } {
+  _u.subVectors(a1, a0);
+  _v.subVectors(b1, b0);
+  _w.subVectors(a0, b0);
+  const a = _u.dot(_u);
+  const b = _u.dot(_v);
+  const c = _v.dot(_v);
+  const d = _u.dot(_w);
+  const e = _v.dot(_w);
   const D = a * c - b * b;
 
   let sN = D;
@@ -122,20 +165,26 @@ function segSegClosest(
 
   const sc = Math.abs(sN) < 1e-8 ? 0 : sN / sD;
   const tc = Math.abs(tN) < 1e-8 ? 0 : tN / tD;
-  return {
-    pa: a0.clone().addScaledVector(u, sc),
-    pb: b0.clone().addScaledVector(v, tc),
-    sc,
-    tc,
-  };
+  _pa.copy(a0).addScaledVector(_u, sc);
+  _pb.copy(b0).addScaledVector(_v, tc);
+  return { sc, tc };
 }
 
-function computeChestForward(pl: PlayerJoints): THREE.Vector3 {
-  const yc = safeUnit(pl.Neck.clone().sub(pl.Core), new THREE.Vector3(0, 1, 0));
-  const xs = safeUnit(pl.LeftShoulder.clone().sub(pl.RightShoulder), new THREE.Vector3(1, 0, 0));
-  return safeUnit(new THREE.Vector3().crossVectors(xs, yc), new THREE.Vector3(0, 0, 1));
+function writeChestForward(pl: PlayerJoints, out: THREE.Vector3): void {
+  _yc.subVectors(pl.Neck, pl.Core);
+  safeUnitInto(_yc, 0, 1, 0);
+  _xs.subVectors(pl.LeftShoulder, pl.RightShoulder);
+  safeUnitInto(_xs, 1, 0, 0);
+  out.crossVectors(_xs, _yc);
+  safeUnitInto(out, 0, 0, 1);
 }
 
+/**
+ * Twin-ribcage + foot-capsule Jacobi PBD collision solver:
+ * - Zero scratch allocations inside inner loops (mobile 60 FPS safe)
+ * - Exact mirror parity (order-independent Jacobi accumulation)
+ * - Rigidly rotates Heel offset by solved Ankle->Toe delta so foot length/angle stays rigid
+ */
 export function resolveFrameCollisions(
   frame: DecodedFrame,
   thicknessScale = 0.92,
@@ -147,30 +196,27 @@ export function resolveFrameCollisions(
     for (const k of Object.keys(frame[pi]) as JointName[]) {
       p[pi][k] = frame[pi][k].clone();
     }
+    for (let bi = 0; bi < BONE_CONSTRAINTS.length; bi++) {
+      const [a, b] = BONE_CONSTRAINTS[bi];
+      _origLens[pi][bi] = frame[pi][b].distanceTo(frame[pi][a]);
+    }
   }
 
-  const caps = makeCapsules(thicknessScale);
-  const origLens = [0, 1].map((pi) =>
-    BONE_CONSTRAINTS.map(([a, b]) => frame[pi][b].distanceTo(frame[pi][a]))
-  );
-  const gripD = [0, 1].map((pi) => frame[pi].LeftWrist.distanceTo(frame[pi].RightWrist));
-  const gripW = gripD.map((d) => 1 - smoothstep(0.14, 0.22, d));
-  const zFwd: [THREE.Vector3, THREE.Vector3] = [computeChestForward(p[0]), computeChestForward(p[1])];
-  const upFb = new THREE.Vector3(0, 1, 0);
+  const caps = getCapsules(thicknessScale);
+  const gripD0 = frame[0].LeftWrist.distanceTo(frame[0].RightWrist);
+  const gripD1 = frame[1].LeftWrist.distanceTo(frame[1].RightWrist);
+  const gripD: [number, number] = [gripD0, gripD1];
+  const gripW: [number, number] = [1 - smoothstep(0.14, 0.22, gripD0), 1 - smoothstep(0.14, 0.22, gripD1)];
+
+  writeChestForward(p[0], _zFwd[0]);
+  writeChestForward(p[1], _zFwd[1]);
 
   for (let it = 0; it < iterations; it++) {
-    const acc: [Record<ActiveJoint, THREE.Vector3>, Record<ActiveJoint, THREE.Vector3>] = [
-      {} as Record<ActiveJoint, THREE.Vector3>,
-      {} as Record<ActiveJoint, THREE.Vector3>,
-    ];
-    const wt: [Record<ActiveJoint, number>, Record<ActiveJoint, number>] = [
-      {} as Record<ActiveJoint, number>,
-      {} as Record<ActiveJoint, number>,
-    ];
     for (let pi = 0; pi < 2; pi++) {
-      for (const k of ACTIVE_JOINTS) {
-        acc[pi][k] = new THREE.Vector3();
-        wt[pi][k] = 0;
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
+        _acc[pi][k].set(0, 0, 0);
+        _wt[pi][k] = 0;
       }
     }
 
@@ -178,27 +224,30 @@ export function resolveFrameCollisions(
       const c0 = caps[i];
       for (let j = 0; j < caps.length; j++) {
         const c1 = caps[j];
-        const { pa, pb, sc, tc } = segSegClosest(p[0][c0.a], p[0][c0.b], p[1][c1.a], p[1][c1.b]);
-        const diff = pb.clone().sub(pa);
-        const dist = diff.length();
+        const { sc, tc } = segSegClosestScratch(p[0][c0.a], p[0][c0.b], p[1][c1.a], p[1][c1.b]);
+        _diff.subVectors(_pb, _pa);
+        const dist = _diff.length();
         const minD = c0.radius + c1.radius;
 
         if (dist < minD) {
           const pen = minD - dist;
-          const rawN = dist > 1e-5 ? diff.clone().divideScalar(dist) : new THREE.Vector3();
-          const bias = new THREE.Vector3();
+          if (dist > 1e-5) _rawN.copy(_diff).divideScalar(dist);
+          else _rawN.set(0, 0, 0);
 
+          _bias.set(0, 0, 0);
           if (c0.isChest) {
             const cw0 = 1 - smoothstep(0.015, 0.085, dist);
-            const fw0 = smoothstep(-0.45, 0.20, rawN.dot(zFwd[0]));
-            bias.copy(zFwd[0]).multiplyScalar(cw0 * (0.25 + 0.75 * fw0));
+            const fw0 = smoothstep(-0.45, 0.20, _rawN.dot(_zFwd[0]));
+            _bias.copy(_zFwd[0]).multiplyScalar(cw0 * (0.25 + 0.75 * fw0));
           } else if (c1.isChest) {
             const cw1 = 1 - smoothstep(0.015, 0.085, dist);
-            const fw1 = smoothstep(-0.45, 0.20, -rawN.dot(zFwd[1]));
-            bias.copy(zFwd[1]).multiplyScalar(-cw1 * (0.25 + 0.75 * fw1));
+            const fw1 = smoothstep(-0.45, 0.20, -_rawN.dot(_zFwd[1]));
+            _bias.copy(_zFwd[1]).multiplyScalar(-cw1 * (0.25 + 0.75 * fw1));
           }
 
-          const nAb = safeUnit(rawN.multiplyScalar(smoothstep(0, 0.03, dist)).add(bias), upFb);
+          _nAb.copy(_rawN).multiplyScalar(smoothstep(0, 0.03, dist)).add(_bias);
+          safeUnitInto(_nAb, _upFb.x, _upFb.y, _upFb.z);
+
           const wa0 = c0.a !== c0.b ? (1 - sc) * INV_MASS[c0.a] : INV_MASS[c0.a];
           const wa1 = c0.a !== c0.b ? sc * INV_MASS[c0.b] : 0;
           const wb0 = c1.a !== c1.b ? (1 - tc) * INV_MASS[c1.a] : INV_MASS[c1.a];
@@ -208,17 +257,17 @@ export function resolveFrameCollisions(
           if (ws > 1e-8) {
             const push = 0.76 * pen;
             const cw = smoothstep(0, 0.015, pen);
-            acc[0][c0.a].addScaledVector(nAb, -(push * (wa0 / ws)));
-            wt[0][c0.a] += cw;
+            _acc[0][c0.a].addScaledVector(_nAb, -(push * (wa0 / ws)));
+            _wt[0][c0.a] += cw;
             if (c0.a !== c0.b) {
-              acc[0][c0.b].addScaledVector(nAb, -(push * (wa1 / ws)));
-              wt[0][c0.b] += cw;
+              _acc[0][c0.b].addScaledVector(_nAb, -(push * (wa1 / ws)));
+              _wt[0][c0.b] += cw;
             }
-            acc[1][c1.a].addScaledVector(nAb, push * (wb0 / ws));
-            wt[1][c1.a] += cw;
+            _acc[1][c1.a].addScaledVector(_nAb, push * (wb0 / ws));
+            _wt[1][c1.a] += cw;
             if (c1.a !== c1.b) {
-              acc[1][c1.b].addScaledVector(nAb, push * (wb1 / ws));
-              wt[1][c1.b] += cw;
+              _acc[1][c1.b].addScaledVector(_nAb, push * (wb1 / ws));
+              _wt[1][c1.b] += cw;
             }
           }
         }
@@ -226,60 +275,63 @@ export function resolveFrameCollisions(
     }
 
     for (let pi = 0; pi < 2; pi++) {
-      for (const k of ACTIVE_JOINTS) {
-        if (wt[pi][k] > 1e-6) {
-          p[pi][k].addScaledVector(acc[pi][k], 1 / Math.sqrt(1 + wt[pi][k]));
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
+        if (_wt[pi][k] > 1e-6) {
+          p[pi][k].addScaledVector(_acc[pi][k], 1 / Math.sqrt(1 + _wt[pi][k]));
         }
       }
 
       if (gripW[pi] > 0.01) {
-        const dv = p[pi].RightWrist.clone().sub(p[pi].LeftWrist);
-        const cl = dv.length();
+        _dv.subVectors(p[pi].RightWrist, p[pi].LeftWrist);
+        const cl = _dv.length();
         if (cl > gripD[pi] + 0.005) {
           const corr = (0.40 * gripW[pi] * (cl - gripD[pi])) / cl;
-          p[pi].LeftWrist.addScaledVector(dv, 0.5 * corr);
-          p[pi].RightWrist.addScaledVector(dv, -0.5 * corr);
+          p[pi].LeftWrist.addScaledVector(_dv, 0.5 * corr);
+          p[pi].RightWrist.addScaledVector(_dv, -0.5 * corr);
         }
       }
 
-      for (const k of ACTIVE_JOINTS) {
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
         const tether = INV_MASS[k] >= 0.8 ? 0.04 : 0.09;
         p[pi][k].lerp(frame[pi][k], tether);
       }
 
       for (let bp = 0; bp < 2; bp++) {
-        const ba = {} as Record<ActiveJoint, THREE.Vector3>;
-        const bc = {} as Record<ActiveJoint, number>;
-        for (const k of ACTIVE_JOINTS) {
-          ba[k] = new THREE.Vector3();
-          bc[k] = 0;
+        for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+          const k = ACTIVE_JOINTS[ki];
+          _ba[k].set(0, 0, 0);
+          _bc[k] = 0;
         }
         for (let bi = 0; bi < BONE_CONSTRAINTS.length; bi++) {
           const [a, b] = BONE_CONSTRAINTS[bi];
-          const dv = p[pi][b].clone().sub(p[pi][a]);
-          const cl = dv.length();
-          const tl = origLens[pi][bi];
+          _dv.subVectors(p[pi][b], p[pi][a]);
+          const cl = _dv.length();
+          const tl = _origLens[pi][bi];
           if (cl > 1e-6 && tl > 1e-6) {
             const corr = (cl - tl) / cl;
             const wa = INV_MASS[a];
             const wb = INV_MASS[b];
             const ws = wa + wb;
-            ba[a].addScaledVector(dv, corr * (wa / ws));
-            bc[a] += 1;
-            ba[b].addScaledVector(dv, -corr * (wb / ws));
-            bc[b] += 1;
+            _ba[a].addScaledVector(_dv, corr * (wa / ws));
+            _bc[a] += 1;
+            _ba[b].addScaledVector(_dv, -corr * (wb / ws));
+            _bc[b] += 1;
           }
         }
-        for (const k of ACTIVE_JOINTS) {
-          if (bc[k] > 0) p[pi][k].addScaledVector(ba[k], 1 / bc[k]);
+        for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+          const k = ACTIVE_JOINTS[ki];
+          if (_bc[k] > 0) p[pi][k].addScaledVector(_ba[k], 1 / _bc[k]);
         }
       }
 
-      for (const k of ACTIVE_JOINTS) {
-        const delta = p[pi][k].clone().sub(frame[pi][k]);
-        const dl = delta.length();
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
+        _delta.subVectors(p[pi][k], frame[pi][k]);
+        const dl = _delta.length();
         if (dl > maxDisp) {
-          p[pi][k].copy(frame[pi][k]).addScaledVector(delta, maxDisp / dl);
+          p[pi][k].copy(frame[pi][k]).addScaledVector(_delta, maxDisp / dl);
         }
         if (p[pi][k].y < 0.02) p[pi][k].y = 0.02;
       }
@@ -289,11 +341,27 @@ export function resolveFrameCollisions(
   for (let pi = 0; pi < 2; pi++) {
     const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
     for (const s of sides) {
-      const dw = p[pi][`${s}Wrist` as JointName].clone().sub(frame[pi][`${s}Wrist` as JointName]);
-      p[pi][`${s}Hand` as JointName] = frame[pi][`${s}Hand` as JointName].clone().add(dw);
-      p[pi][`${s}Fingers` as JointName] = frame[pi][`${s}Fingers` as JointName].clone().add(dw);
-      const da = p[pi][`${s}Ankle` as JointName].clone().sub(frame[pi][`${s}Ankle` as JointName]);
-      p[pi][`${s}Heel` as JointName] = frame[pi][`${s}Heel` as JointName].clone().add(da);
+      const wristK = `${s}Wrist` as JointName;
+      const handK = `${s}Hand` as JointName;
+      const fingK = `${s}Fingers` as JointName;
+      _dw.subVectors(p[pi][wristK], frame[pi][wristK]);
+      p[pi][handK].copy(frame[pi][handK]).add(_dw);
+      p[pi][fingK].copy(frame[pi][fingK]).add(_dw);
+
+      // Rigidly rotate Heel offset around Ankle using solved Ankle->Toe orientation delta
+      const ankK = `${s}Ankle` as JointName;
+      const toeK = `${s}Toe` as JointName;
+      const heelK = `${s}Heel` as JointName;
+      _vOrigFoot.subVectors(frame[pi][toeK], frame[pi][ankK]);
+      _vNewFoot.subVectors(p[pi][toeK], p[pi][ankK]);
+      _heelOffset.subVectors(frame[pi][heelK], frame[pi][ankK]);
+      if (_vOrigFoot.lengthSq() > 1e-6 && _vNewFoot.lengthSq() > 1e-6) {
+        _vOrigFoot.normalize();
+        _vNewFoot.normalize();
+        _qFootRot.setFromUnitVectors(_vOrigFoot, _vNewFoot);
+        _heelOffset.applyQuaternion(_qFootRot);
+      }
+      p[pi][heelK].copy(p[pi][ankK]).add(_heelOffset);
     }
   }
 

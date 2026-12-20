@@ -89,14 +89,14 @@ export function solvePlayerPose(
   out.waist = {
     position: hipMid.clone(),
     quaternion: qWaist,
-    scale: new THREE.Vector3(ts, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.80, 1.25), ts),
+    scale: new THREE.Vector3(ts, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.75, 1.32), ts),
   };
   out.chest = {
     position: jm.Core.clone(),
     quaternion: qChest,
     scale: new THREE.Vector3(
       clamp(jm.LeftShoulder.distanceTo(jm.RightShoulder) / 0.336, 0.88, 1.12) * ts,
-      clamp(jm.Neck.distanceTo(jm.Core) / meta.chest.restLength, 0.80, 1.25),
+      clamp(jm.Neck.distanceTo(jm.Core) / meta.chest.restLength, 0.75, 1.32),
       ts
     ),
   };
@@ -150,7 +150,7 @@ export function solvePlayerPose(
     out[`upper_arm_${tag}`] = {
       position: S.clone(),
       quaternion: makeBasisQuat(uUa, zUa),
-      scale: new THREE.Vector3(ts, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.78, 1.30), ts),
+      scale: new THREE.Vector3(ts, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.72, 1.38), ts),
     };
 
     const zFaRaw = reject(zPalm, uFa);
@@ -158,7 +158,7 @@ export function solvePlayerPose(
     out[`forearm_${tag}`] = {
       position: E.clone(),
       quaternion: makeBasisQuat(uFa, zFa),
-      scale: new THREE.Vector3(ts, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.78, 1.30), ts),
+      scale: new THREE.Vector3(ts, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.72, 1.38), ts),
     };
   }
 
@@ -198,12 +198,12 @@ export function solvePlayerPose(
     out[`thigh_${tag}`] = {
       position: Hip.clone(),
       quaternion: makeBasisQuat(uTh, zLeg),
-      scale: new THREE.Vector3(ts, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.78, 1.25), ts),
+      scale: new THREE.Vector3(ts, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.72, 1.35), ts),
     };
     out[`shin_${tag}`] = {
       position: K.clone(),
       quaternion: makeBasisQuat(uSh, zSh),
-      scale: new THREE.Vector3(ts, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.78, 1.25), ts),
+      scale: new THREE.Vector3(ts, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.72, 1.35), ts),
     };
 
     const yFootRaw = reject(A.clone().sub(Heel), zFoot);

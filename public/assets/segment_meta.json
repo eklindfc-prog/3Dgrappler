@@ -1,7 +1,8 @@
 {
-  "source": "Grappling Lab Pro No-Gi Athlete v6.0 (Short-Sleeve + Bare Arms/Legs + 5-Toe Anatomical Feet + 0 Bad Normals)",
+  "source": "Grappling Lab Seamless Skinned Athlete v9.1 (0 Orphans, 0 Zero Normals, Clean Ear UV, Baked PBR Textures)",
   "coordinateSystem": "glTF / Three.js Right-Handed Y-Up (+X left, +Y up, +Z forward)",
   "materials": [
+    "mat_head",
     "mat_rashguard",
     "mat_shorts",
     "mat_arm_lower",
