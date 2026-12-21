@@ -105,7 +105,7 @@ describe('bone axial twist, continuity & pivot integrity', () => {
 
           for (let pi = 0; pi < 2; pi++) {
             const pLabel = pi === 0 ? 'Blue' : 'Red';
-            const pose = solvePlayerPose(frame[pi], meta.segments, 0.92);
+            const pose = solvePlayerPose(frame[pi], meta.segments, 0.92, frame[1 - pi]);
 
             for (const ch of CHAINS) {
               const p = pose[ch.parent];

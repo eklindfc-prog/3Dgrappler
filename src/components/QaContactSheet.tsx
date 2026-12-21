@@ -145,8 +145,8 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
           let live = interpolateFramesCatmullRom(frames, p.frame ?? 0);
           if (config.antiClip) live = resolveFrameCollisions(live, config.limbThicknessScale, 9);
           if (p.mirror) live = mirrorFrame(live);
-          rig0.applyPose(solvePlayerPose(live[0], asset.meta.segments, config.limbThicknessScale));
-          rig1.applyPose(solvePlayerPose(live[1], asset.meta.segments, config.limbThicknessScale));
+          rig0.applyPose(solvePlayerPose(live[0], asset.meta.segments, config.limbThicknessScale, live[1]));
+          rig1.applyPose(solvePlayerPose(live[1], asset.meta.segments, config.limbThicknessScale, live[0]));
           rig0.updateAoCapsules(live[0], live[1], config.limbThicknessScale);
           rig1.updateAoCapsules(live[1], live[0], config.limbThicknessScale);
           const cent = computeFrameCentroid(live);

@@ -3,7 +3,7 @@ export type KitStyle = 'short' | 'long' | 'clean';
 export type QualityMode = 'auto' | 'mobile' | 'high' | 'ultra';
 export type ResolvedQuality = 'mobile' | 'high' | 'ultra';
 
-/** Feature flag controlling swap from procedural/v9.1 athlete mesh to anatomical CC0 GLB (set false for instant fallback). */
+/** Always uses the anatomical CC0 GLB athlete (public/models/athlete.glb). */
 export const USE_GLB_ATHLETE = true;
 
 export interface PlayerPalette {
@@ -18,6 +18,8 @@ export interface PlayerPalette {
   palm: string;
   sole: string;
   hair: string;
+  /** Controls athletic fade taper height on sides/nape (0 = classic short crop, 1 = tighter high fade). */
+  hairFadeHeight?: number;
 }
 
 export interface Grapple3DConfig {
@@ -77,10 +79,11 @@ export const DEFAULT_GRAPPLE3D_CONFIG: Grapple3DConfig = {
       accent: '#60A5FA',
       shorts: '#1D2430',
       spats: '#162F59',
-      skin: '#BE8463',
-      palm: '#D2A68A',
-      sole: '#7D5742',
-      hair: '#241A15',
+      skin: '#C48A68',
+      palm: '#D6AA8E',
+      sole: '#825B45',
+      hair: '#2B1E17',
+      hairFadeHeight: 0.0,
     },
     {
       rashguard: '#B42331',
@@ -90,10 +93,11 @@ export const DEFAULT_GRAPPLE3D_CONFIG: Grapple3DConfig = {
       accent: '#F87171',
       shorts: '#271E23',
       spats: '#5E161E',
-      skin: '#AC7455',
-      palm: '#C49679',
-      sole: '#6F4B37',
-      hair: '#171211',
+      skin: '#AA7254',
+      palm: '#C29478',
+      sole: '#6C4936',
+      hair: '#151212',
+      hairFadeHeight: 0.48,
     },
   ],
 };

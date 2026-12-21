@@ -3,13 +3,17 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { GL_LINK_PATH } from './brandMark';
-import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES, USE_GLB_ATHLETE } from './config';
+import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES } from './config';
 import { DecodedFrame, PlayerJoints } from './decoder';
+import {
+  createJointDeformDrivers,
+  smoothAthleteJointWeights,
+  updateJointDeformDrivers,
+} from './jointDeformer';
 import { MAT_PANEL_CONFIG } from './matShaderMath';
 import { smoothAthleteGeometryNormals } from './normalSmoother';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
 import {
-  attachHandFootDetails,
   createEnhancedSkinNormalMap,
   createProceduralFabricMaps,
   createProceduralMatVinylMaps,
@@ -283,23 +287,19 @@ function createStudioRoomEnvironment(renderer: THREE.WebGLRenderer): { tex: THRE
   };
 }
 
-function resolveAthleteGlbUrl(base: string, useGlbAthlete: boolean): string {
-  if (!useGlbAthlete) return `${base}/grappler_clean.glb`;
+function resolveAthleteGlbUrl(base: string): string {
   if (base === 'assets') return 'models/athlete.glb';
   if (base.endsWith('/assets')) return `${base.slice(0, -'/assets'.length)}/models/athlete.glb`;
   return `${base}/../models/athlete.glb`;
 }
 
-export function loadGrapplerAsset(
-  assetBaseUrl = './assets',
-  useGlbAthlete = USE_GLB_ATHLETE
-): Promise<LoadedGrapplerAsset> {
+export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrapplerAsset> {
   const base = assetBaseUrl.replace(/\/+$/, '');
-  const cacheKey = `${base}:${useGlbAthlete ? 'glb' : 'proc'}`;
+  const cacheKey = `${base}:athlete`;
   const existing = assetCache.get(cacheKey);
   if (existing) return existing;
 
-  const glbUrl = resolveAthleteGlbUrl(base, useGlbAthlete);
+  const glbUrl = resolveAthleteGlbUrl(base);
 
   const promise = (async () => {
     const [metaRes, gltf, textures] = await Promise.all([
@@ -309,10 +309,12 @@ export function loadGrapplerAsset(
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
-    // Compute position-welded smooth vertex normals across UV & material seams (topology/UVs/weights untouched)
+    // Compute position-welded smooth vertex normals + baked geometric cavity AO across seams
     smoothAthleteGeometryNormals(gltf.scene);
-    gltf.scene.userData.isGlbAthlete = useGlbAthlete;
-    return { templateRoot: gltf.scene, meta, textures, isGlbAthlete: useGlbAthlete };
+    // Smooth shoulder, hip, and knee skinning weights across material/UV seams with strict X-symmetry
+    smoothAthleteJointWeights(gltf.scene);
+    gltf.scene.userData.isGlbAthlete = true;
+    return { templateRoot: gltf.scene, meta, textures, isGlbAthlete: true };
   })().catch((err) => {
     // Evict failed promise so retries can recover cleanly
     assetCache.delete(cacheKey);
@@ -811,6 +813,8 @@ interface UniformBag {
   uLimbScale: { value: number };
   uRimIntensity: { value: number };
   uSkinColor: { value: THREE.Color };
+  uHairColor: { value: THREE.Color };
+  uHairFade: { value: number };
   uSleeveColor: { value: THREE.Color };
   uSpatsColor: { value: THREE.Color };
   uPanelDark: { value: THREE.Color };
@@ -824,9 +828,17 @@ interface UniformBag {
   uSelfR: { value: number[] };
   uBoneDqR: { value: THREE.Vector4[] };
   uBoneDqD: { value: THREE.Vector4[] };
+  uShoulderL: { value: THREE.Vector4 };
+  uShoulderR: { value: THREE.Vector4 };
+  uHipL: { value: THREE.Vector4 };
+  uHipR: { value: THREE.Vector4 };
+  uKneeL: { value: THREE.Vector4 };
+  uKneeR: { value: THREE.Vector4 };
 }
 
 const DQS_BONE_COUNT = 17;
+const _scratchColorA = new THREE.Color();
+const _scratchColorB = new THREE.Color();
 
 function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
   if (mode === 'long') return 1.0;
@@ -838,22 +850,14 @@ function injectSkinnedAthleteShader(
   mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial,
   slot: MaterialSlotName,
   sharedUniforms: UniformBag,
-  isGlbAthlete = false,
   athleteNormalTex: THREE.Texture | null = null,
   neckSkinNormalTex: THREE.Texture | null = null,
   neckSkinRoughTex: THREE.Texture | null = null
 ): void {
-  const hasBakedNormal = isGlbAthlete && athleteNormalTex !== null;
+  const hasBakedNormal = athleteNormalTex !== null;
   const hasNeckSkinTex = slot === 'mat_rashguard' && neckSkinNormalTex !== null && neckSkinRoughTex !== null;
   const needsAthleteUv = hasBakedNormal || hasNeckSkinTex;
-  const cacheKey =
-    slot === 'mat_head'
-      ? isGlbAthlete
-        ? 'gl-v109-dqsr-glb-skinned-mat_head-sculpted'
-        : 'gl-v109-dqsr-skinned-mat_head-mannequin'
-      : isGlbAthlete
-        ? `gl-v109-dqsr-glb-skinned-${slot}`
-        : `gl-v109-dqsr-skinned-${slot}`;
+  const cacheKey = `gl-v111-dqsr-psd-athlete-${slot}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uKitMode = sharedUniforms.uKitMode;
@@ -861,6 +865,8 @@ function injectSkinnedAthleteShader(
     shader.uniforms.uLimbScale = sharedUniforms.uLimbScale;
     shader.uniforms.uRimIntensity = sharedUniforms.uRimIntensity;
     shader.uniforms.uSkinColor = sharedUniforms.uSkinColor;
+    shader.uniforms.uHairColor = sharedUniforms.uHairColor;
+    shader.uniforms.uHairFade = sharedUniforms.uHairFade;
     shader.uniforms.uSleeveColor = sharedUniforms.uSleeveColor;
     shader.uniforms.uSpatsColor = sharedUniforms.uSpatsColor;
     shader.uniforms.uPanelDark = sharedUniforms.uPanelDark;
@@ -874,6 +880,12 @@ function injectSkinnedAthleteShader(
     shader.uniforms.uSelfR = sharedUniforms.uSelfR;
     shader.uniforms.uBoneDqR = sharedUniforms.uBoneDqR;
     shader.uniforms.uBoneDqD = sharedUniforms.uBoneDqD;
+    shader.uniforms.uShoulderL = sharedUniforms.uShoulderL;
+    shader.uniforms.uShoulderR = sharedUniforms.uShoulderR;
+    shader.uniforms.uHipL = sharedUniforms.uHipL;
+    shader.uniforms.uHipR = sharedUniforms.uHipR;
+    shader.uniforms.uKneeL = sharedUniforms.uKneeL;
+    shader.uniforms.uKneeR = sharedUniforms.uKneeR;
     if (hasBakedNormal) {
       shader.uniforms.uAthleteNormal = { value: athleteNormalTex };
     }
@@ -886,6 +898,12 @@ function injectSkinnedAthleteShader(
 #ifdef USE_SKINNING
 uniform vec4 uBoneDqR[${DQS_BONE_COUNT}];
 uniform vec4 uBoneDqD[${DQS_BONE_COUNT}];
+uniform vec4 uShoulderL;
+uniform vec4 uShoulderR;
+uniform vec4 uHipL;
+uniform vec4 uHipR;
+uniform vec4 uKneeL;
+uniform vec4 uKneeR;
 
 vec3 glQuatRotateVec(vec4 q, vec3 v) {
   return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
@@ -895,6 +913,126 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
   vec3 r = glQuatRotateVec(qr, v);
   vec3 t = 2.0 * (qd.xyz * qr.w - qr.xyz * qd.w + cross(qr.xyz, qd.xyz));
   return r + t;
+}
+
+// X-symmetric bind-space Pose-Space Deformation (PSD) correctives for shoulders, hips, knees & elbows.
+// Strictly zero at rest pose and identical across material/UV seams (depends only on welded pos/normal).
+vec3 glComputeSideJointPsd(vec3 p, vec3 n, float sideSign, vec4 sh, vec4 hip, vec4 kn) {
+  float sx = p.x * sideSign;
+  if (sx < -0.025) return vec3(0.0);
+  float sideMask = smoothstep(-0.022, 0.028, sx);
+  float midLock = smoothstep(0.004, 0.036, abs(p.x));
+  vec3 delta = vec3(0.0);
+
+  // 1. SHOULDER & AXILLA (pivot at sx=0.168, y=1.460, z=0.0)
+  float shAct = sh.x + sh.y + sh.z + sh.w;
+  if (shAct > 0.001 && p.y > 1.25 && p.y < 1.57) {
+    float shBandY = smoothstep(1.26, 1.33, p.y) * (1.0 - smoothstep(1.50, 1.56, p.y));
+    float shBandX = smoothstep(0.065, 0.125, sx) * (1.0 - smoothstep(0.245, 0.305, sx));
+
+    // Deltoid cap volume lift during overhead elevation, cross-body reach & shoulder twist
+    float deltY = smoothstep(1.37, 1.43, p.y) * (1.0 - smoothstep(1.50, 1.555, p.y));
+    float deltX = smoothstep(0.125, 0.175, sx) * (1.0 - smoothstep(0.235, 0.285, sx));
+    float deltOut = smoothstep(0.05, 0.55, n.x * sideSign * 0.72 + n.y * 0.68);
+    float deltAmt = (sh.x * 0.78 + sh.y * 0.38 + sh.w * 0.22) * deltY * deltX * deltOut;
+    delta += vec3(sideSign * 0.70, 0.66, 0.08) * (0.0110 * deltAmt);
+
+    // Axilla (armpit) fold anti-pinch cushion
+    float axY = smoothstep(1.29, 1.355, p.y) * (1.0 - smoothstep(1.41, 1.465, p.y));
+    float axX = smoothstep(0.095, 0.145, sx) * (1.0 - smoothstep(0.195, 0.245, sx));
+    float axAmt = (sh.x * 0.58 + sh.y * 0.68 + sh.z * 0.58) * axY * axX;
+    vec3 axDir = normalize(n * 0.72 + vec3(sideSign * 0.42, -0.34, 0.08));
+    delta += axDir * (0.0085 * axAmt);
+
+    // Anterior pec-deltoid bridge decompression during cross-body reach
+    float antMask = smoothstep(0.025, 0.085, p.z) * shBandY * shBandX;
+    delta += normalize(n * 0.65 + vec3(sideSign * 0.22, 0.14, 0.72)) * (0.0065 * sh.y * antMask);
+
+    // Posterior rear-deltoid / scapular cushion during posterior arm extension
+    float postMask = smoothstep(-0.025, -0.085, p.z) * shBandY * shBandX;
+    delta += normalize(n * 0.65 + vec3(sideSign * 0.24, 0.10, -0.72)) * (0.0065 * sh.z * postMask);
+  }
+
+  // 2. HIP, INGUINAL CREASE, GLUTE & ADDUCTOR (pivot at sx=0.114, y=0.920, z=0.0)
+  float hipAct = hip.x + hip.y + hip.z + hip.w;
+  if (hipAct > 0.001 && p.y > 0.70 && p.y < 1.06) {
+    float hipFlexPow = pow(clamp(hip.x, 0.0, 1.0), 1.15);
+
+    // Anterior inguinal hip-crease anti-pinch (prevents deep guard/tuck abdominal folding)
+    float ingY = smoothstep(0.81, 0.885, p.y) * (1.0 - smoothstep(0.955, 1.025, p.y));
+    float ingX = smoothstep(0.020, 0.070, sx) * (1.0 - smoothstep(0.160, 0.215, sx));
+    float ingZ = smoothstep(0.005, 0.065, p.z);
+    float ingAmt = hipFlexPow * ingY * ingX * ingZ;
+    delta += vec3(sideSign * 0.20 * midLock, 0.14, 0.96) * (0.0115 * ingAmt);
+
+    // Posterior gluteal & sub-gluteal volume preservation during hip flexion & abduction
+    float gluteY = smoothstep(0.75, 0.835, p.y) * (1.0 - smoothstep(0.945, 1.015, p.y));
+    float gluteX = sideMask * (1.0 - smoothstep(0.165, 0.225, sx));
+    float gluteZ = smoothstep(-0.015, -0.075, p.z);
+    float gluteAmt = (hip.x * 0.88 + hip.y * 0.28) * gluteY * gluteX * gluteZ;
+    delta += vec3(sideSign * 0.18 * midLock, -0.22, -0.95) * (0.0120 * gluteAmt);
+
+    // Lateral trochanter / iliac-crest cushion during hip abduction (wide guard / splits)
+    float latY = smoothstep(0.81, 0.88, p.y) * (1.0 - smoothstep(0.96, 1.03, p.y));
+    float latX = smoothstep(0.115, 0.160, sx) * (1.0 - smoothstep(0.205, 0.245, sx));
+    float latAmt = (hip.y * 0.82 + hip.x * 0.24) * latY * latX;
+    delta += vec3(sideSign * 0.88, 0.26, 0.0) * (0.0075 * latAmt);
+
+    // Medial upper-thigh / adductor crease decompression during splits & cross-midline passes
+    float medY = smoothstep(0.73, 0.80, p.y) * (1.0 - smoothstep(0.885, 0.945, p.y));
+    float medX = sideMask * (1.0 - smoothstep(0.078, 0.118, sx));
+    float medAmt = (hip.y * 0.65 + hip.w * 0.55 + hip.x * 0.22) * medY * medX;
+    delta += vec3(n.x * midLock, n.y, n.z) * (0.0058 * medAmt);
+
+    // Posterior hip-extension bridge fill
+    float extY = smoothstep(0.80, 0.88, p.y) * (1.0 - smoothstep(0.95, 1.01, p.y));
+    delta += vec3(sideSign * 0.14 * midLock, 0.12, -0.96) * (0.0065 * hip.z * extY * gluteX * gluteZ);
+  }
+
+  // 3. KNEE & POPLITEAL FOSSA (pivot at sx=0.122, y=0.487, z=0.015; sloped leg centerline)
+  if (kn.x > 0.001 && p.y > 0.30 && p.y < 0.68) {
+    float legT = clamp((p.y - 0.10) / 0.56, 0.0, 1.0);
+    float legCenterX = mix(0.178, 0.128, legT);
+    float legCenterZ = mix(-0.060, 0.008, legT);
+    float zRel = p.z - legCenterZ;
+    float latRel = sx - legCenterX;
+    float legXMask = smoothstep(0.045, 0.085, sx) * (1.0 - smoothstep(0.215, 0.265, sx));
+    float kneePow = pow(clamp(kn.x, 0.0, 1.0), 1.20);
+
+    // Anterior patella volume preservation (stops kneecap flattening at 120-150 deg bends)
+    float patY = smoothstep(0.425, 0.472, p.y) * (1.0 - smoothstep(0.515, 0.565, p.y));
+    float patZ = smoothstep(0.005, 0.045, zRel);
+    float patAmt = kn.x * patY * patZ * legXMask;
+    delta += vec3(0.0, 0.08, 0.99) * (0.0108 * patAmt);
+
+    // Posterior popliteal fossa anti-pinch: lateral soft-tissue spreading + gentle posterior lift
+    float popY = smoothstep(0.415, 0.468, p.y) * (1.0 - smoothstep(0.515, 0.565, p.y));
+    float popZ = smoothstep(-0.012, -0.052, zRel);
+    float popAmt = kneePow * popY * popZ * legXMask;
+    float spreadDir = clamp(latRel / 0.032, -1.0, 1.0) * sideSign;
+    delta += vec3(spreadDir * 0.0086, 0.0, 0.0) * popAmt;
+    delta += n * (0.0044 * popAmt);
+
+    // Distal anterior quad & upper gastrocnemius calf anatomical bulge during deep knee flexion
+    float quadY = smoothstep(0.535, 0.585, p.y) * (1.0 - smoothstep(0.625, 0.675, p.y));
+    float calfY = smoothstep(0.315, 0.365, p.y) * (1.0 - smoothstep(0.410, 0.455, p.y));
+    delta += n * (0.0045 * kn.x * legXMask * (quadY * patZ + calfY * popZ));
+  }
+
+  // 4. ELBOW ANTECUBITAL CREASE (pivot at sx=0.275, y=1.191, z=0.0)
+  if (kn.y > 0.001 && p.y > 1.12 && p.y < 1.29) {
+    float elbY = smoothstep(1.13, 1.18, p.y) * (1.0 - smoothstep(1.22, 1.275, p.y));
+    float elbX = smoothstep(0.205, 0.245, sx) * (1.0 - smoothstep(0.325, 0.375, sx));
+    float elbAmt = pow(clamp(kn.y, 0.0, 1.0), 1.20) * elbY * elbX;
+    delta += n * (0.0052 * elbAmt);
+  }
+
+  return delta * sideMask;
+}
+
+vec3 glComputeJointPsd(vec3 p, vec3 n) {
+  return glComputeSideJointPsd(p, n, 1.0, uShoulderL, uHipL, uKneeL)
+       + glComputeSideJointPsd(p, n, -1.0, uShoulderR, uHipR, uKneeR);
 }
 #endif`;
 
@@ -958,6 +1096,14 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         ${needsAthleteUv ? 'varying vec2 vAthleteUv;' : ''}`
       )
       .replace('#include <skinning_pars_vertex>', dqsParsVertex)
+      .replace(
+        '#include <beginnormal_vertex>',
+        `#include <beginnormal_vertex>
+        #ifdef USE_SKINNING
+          vec3 glPsdOffset = glComputeJointPsd(position, normalize(objectNormal));
+          objectNormal = normalize(objectNormal + glPsdOffset * 5.8);
+        #endif`
+      )
       .replace('#include <skinnormal_vertex>', dqsSkinNormalVertex)
       .replace('#include <skinning_vertex>', dqsSkinVertex)
       .replace(
@@ -970,6 +1116,9 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         `#include <begin_vertex>
         vBindPos = position;
         vBindNorm = normalize(normal);
+        #ifdef USE_SKINNING
+          transformed += glPsdOffset;
+        #endif
         ${needsAthleteUv ? 'vAthleteUv = uv;' : ''}`
       )
       .replace(
@@ -977,6 +1126,53 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         `#include <project_vertex>
         vWorldPosAO = (modelMatrix * vec4(transformed, 1.0)).xyz;`
       );
+
+    const headHairHelper =
+      slot === 'mat_head'
+        ? `
+      // Calibrated to athlete.glb head bounds: x[-0.098..0.098], y[1.586..1.822], z[-0.060..0.177].
+      // Ear pinna sits at |x|>0.081, y[1.652..1.709], z[0.018..0.056].
+      // Returns vec3(hairMask, hairDensity, strandTex). 100% X-symmetric.
+      vec3 evalAthleticHair(vec3 bp, float fadeAmt) {
+        float hx = abs(bp.x);
+        float hy = bp.y;
+        float hz = bp.z;
+        float frontT = smoothstep(-0.042, 0.125, hz);
+        float baseY = mix(1.638, 1.754, frontT);
+        // Tapered short sideburn in front of the ear
+        float sideburnDip = 0.022 * exp(-0.5 * pow((hz - 0.074) / 0.015, 2.0)) * smoothstep(0.048, 0.072, hx);
+        // Clean athletic arch above the ear pinna (clears y=1.709 with margin)
+        float earArch = 0.030 * exp(-0.5 * pow((hz - 0.036) / 0.021, 2.0)) * smoothstep(0.045, 0.068, hx);
+        // Subtle natural athletic temple corner recession on forehead
+        float templeCorner = 0.009 * exp(-0.5 * pow((hx - 0.054) / 0.015, 2.0)) * smoothstep(0.078, 0.118, hz);
+        // High-fade variation (Blue: classic crop 0.0; Red: tighter high-fade ~0.48)
+        float sideBackWeight = 1.0 - smoothstep(0.064, 0.114, hz);
+        float fadeLift = fadeAmt * 0.026 * sideBackWeight;
+        float hairLineY = baseY - sideburnDip + earArch + templeCorner + fadeLift;
+
+        float dHair = hy - hairLineY;
+        float aa = max(0.0012, fwidth(dHair) * 1.15);
+        float feather = mix(0.0055, mix(0.012, 0.026, fadeAmt), sideBackWeight);
+        // Explicit lateral ear pinna guard so zero hair bleeds onto the ears
+        float earPinnaGuard = smoothstep(0.076, 0.083, hx)
+                            * smoothstep(1.722, 1.710, hy)
+                            * smoothstep(0.008, 0.020, hz)
+                            * smoothstep(0.066, 0.054, hz);
+        float rawMask = smoothstep(-aa, feather + aa, dHair)
+                      * (1.0 - earPinnaGuard)
+                      * smoothstep(1.618, 1.636, hy);
+        // Clipper-fade density gradient: fuller on crown, tapered buzz along lower sides/nape
+        float fadeBand = mix(0.014, 0.034 + fadeAmt * 0.026, sideBackWeight);
+        float density = rawMask * mix(0.68, 1.0, smoothstep(0.0, fadeBand, max(0.0, dHair)));
+
+        // Seamless X-symmetric multi-frequency short cropped hair strand texture
+        float s1 = sin(hx * 310.0 + (hz - 0.045) * 95.0 + hy * 55.0);
+        float s2 = sin(hx * 540.0 - (hz - 0.045) * 210.0 + hy * 120.0);
+        float s3 = cos(hy * 420.0 + (hz - 0.045) * 340.0 + hx * 140.0);
+        float strandTex = clamp(0.5 + 0.28 * s1 + 0.14 * s2 + 0.08 * s3, 0.0, 1.0);
+        return vec3(rawMask, density, strandTex);
+      }`
+        : '';
 
     const commonFrag = `#include <common>
       varying vec3 vBindPos;
@@ -991,6 +1187,8 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
       uniform float uLimbScale;
       uniform float uRimIntensity;
       uniform vec3 uSkinColor;
+      uniform vec3 uHairColor;
+      uniform float uHairFade;
       uniform vec3 uSleeveColor;
       uniform vec3 uSpatsColor;
       uniform vec3 uPanelDark;
@@ -1002,6 +1200,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
       uniform vec3 uSelfA[2];
       uniform vec3 uSelfB[2];
       uniform float uSelfR[2];
+      ${headHairHelper}
 
       float evalCapOcc(vec3 p, vec3 n, vec3 a, vec3 b, float rad, float strength) {
         if (rad <= 0.001) return 0.0;
@@ -1042,165 +1241,132 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
     let roughnessChunk = '#include <roughnessmap_fragment>';
 
     if (slot === 'mat_head') {
-      if (isGlbAthlete) {
-        // Real sculpted anatomical CC0 head geometry: skip painted mannequin face shadows/highlights
-        // so natural 3D nose, brow, eye sockets, ears, and jawline shade cleanly under studio lighting.
-        roughnessChunk = `#include <roughnessmap_fragment>
-          roughnessFactor = clamp(roughnessFactor, 0.50, 0.62);`;
-      } else {
-        colorChunk = `#include <color_fragment>
-        // Sculpted athletic mannequin head planes (zero painted eyes/brows/hair; unified warm skin across head, neck & body)
+      colorChunk = `#include <color_fragment>
+        // Sculpted athletic head (no painted eyes/brows) + short cropped athletic hair cap
         vec3 bnHead = normalize(vBindNorm);
         float hx = abs(vBindPos.x);
         float hy = vBindPos.y;
         float hz = vBindPos.z;
-        float isFrontFace = smoothstep(0.025, 0.082, hz);
+        vec3 hairEval = evalAthleticHair(vBindPos, uHairFade);
+        float hairMask = hairEval.x;
+        float hairDensity = hairEval.y;
+        float hairStrand = hairEval.z;
 
-        // 1. Sculpted nose bridge crest, side walls & sub-nasal shadow for instant orientation clarity
-        float noseBridge = exp(-0.5 * pow(hx / 0.0085, 2.0))
-                         * smoothstep(1.666, 1.678, hy) * smoothstep(1.720, 1.702, hy)
-                         * smoothstep(0.100, 0.118, hz);
-        float noseSide = exp(-0.5 * pow((hx - 0.0155) / 0.0075, 2.0))
-                       * smoothstep(1.664, 1.676, hy) * smoothstep(1.716, 1.702, hy)
-                       * smoothstep(0.088, 0.106, hz)
-                       * smoothstep(0.20, 0.72, abs(bnHead.x));
-        float underNose = exp(-0.5 * pow(hx / 0.016, 2.0))
-                        * exp(-0.5 * pow((hy - 1.660) / 0.0075, 2.0))
-                        * smoothstep(0.094, 0.112, hz)
-                        * smoothstep(0.08, -0.52, bnHead.y);
+        // Subtle natural facial skin tonal warmth (cheeks, nose bridge, ear pinna, natural lips)
+        float cheekWarm = exp(-0.5 * pow((hx - 0.046) / 0.022, 2.0))
+                        * exp(-0.5 * pow((hy - 1.676) / 0.022, 2.0))
+                        * smoothstep(0.095, 0.135, hz);
+        float noseWarm = exp(-0.5 * pow(hx / 0.016, 2.0))
+                       * smoothstep(1.648, 1.664, hy) * smoothstep(1.714, 1.692, hy)
+                       * smoothstep(0.140, 0.165, hz);
+        float earWarm = smoothstep(0.078, 0.089, hx)
+                      * smoothstep(1.646, 1.664, hy) * smoothstep(1.718, 1.702, hy)
+                      * smoothstep(0.012, 0.026, hz) * smoothstep(0.062, 0.048, hz);
+        float lipZone = exp(-0.5 * pow(hx / 0.024, 2.0))
+                      * exp(-0.5 * pow((hy - 1.634) / 0.0075, 2.0))
+                      * smoothstep(0.142, 0.158, hz);
 
-        // 2. Crisp supraorbital brow ridge & clean architectural orbital hollows (no painted eyes/brows)
-        float browRidge = exp(-0.5 * pow((hy - 1.729) / 0.0075, 2.0))
-                        * smoothstep(0.058, 0.040, hx) * smoothstep(0.002, 0.012, hx)
-                        * smoothstep(0.086, 0.106, hz)
-                        * smoothstep(-0.08, 0.45, bnHead.y);
-        float orbitalHollow = exp(-0.5 * pow((hx - 0.029) / 0.0155, 2.0))
-                            * exp(-0.5 * pow((hy - 1.707) / 0.0115, 2.0))
-                            * smoothstep(0.082, 0.102, hz)
-                            * (0.48 + 0.52 * smoothstep(0.28, -0.42, bnHead.y));
-        float glabellaDip = exp(-0.5 * pow(hx / 0.011, 2.0))
-                          * exp(-0.5 * pow((hy - 1.710) / 0.009, 2.0))
-                          * smoothstep(0.095, 0.110, hz);
+        // Gentle sculpted shadow depth complementing baked vertex cavity AO
+        float browShade = exp(-0.5 * pow((hx - 0.031) / 0.018, 2.0))
+                        * exp(-0.5 * pow((hy - 1.706) / 0.012, 2.0))
+                        * smoothstep(0.120, 0.145, hz)
+                        * smoothstep(0.22, -0.35, bnHead.y);
+        float underNoseShade = exp(-0.5 * pow(hx / 0.020, 2.0))
+                             * exp(-0.5 * pow((hy - 1.651) / 0.008, 2.0))
+                             * smoothstep(0.138, 0.160, hz)
+                             * smoothstep(0.15, -0.45, bnHead.y);
+        float subJawShade = smoothstep(1.636, 1.592, hy)
+                          * smoothstep(0.16, -0.55, bnHead.y)
+                          * smoothstep(-0.015, 0.075, hz);
 
-        // 3. Zygomatic cheekbone planes, soft cheek hollow & sculpted chin/jawline contour
-        float cheekPlane = exp(-0.5 * pow((hx - 0.049) / 0.015, 2.0))
-                         * exp(-0.5 * pow((hy - 1.686) / 0.013, 2.0))
-                         * smoothstep(0.032, 0.072, hz)
-                         * smoothstep(-0.05, 0.45, bnHead.y);
-        float cheekHollow = exp(-0.5 * pow((hx - 0.048) / 0.015, 2.0))
-                          * exp(-0.5 * pow((hy - 1.656) / 0.014, 2.0))
-                          * smoothstep(0.020, 0.064, hz);
-        float templePlane = exp(-0.5 * pow((hx - 0.062) / 0.013, 2.0))
-                          * exp(-0.5 * pow((hy - 1.740) / 0.024, 2.0))
-                          * smoothstep(0.018, 0.062, hz);
-        float chinPlane = exp(-0.5 * pow(hx / 0.020, 2.0))
-                        * exp(-0.5 * pow((hy - 1.627) / 0.011, 2.0))
-                        * smoothstep(0.078, 0.096, hz);
-        float chinFold = exp(-0.5 * pow(hx / 0.022, 2.0))
-                       * exp(-0.5 * pow((hy - 1.638) / 0.0055, 2.0))
-                       * smoothstep(0.086, 0.102, hz)
-                       * smoothstep(0.15, -0.35, bnHead.y);
-        float jawEdge = exp(-0.5 * pow((hy - (1.628 + (hx - 0.020) * 0.48)) / 0.009, 2.0))
-                      * smoothstep(0.020, 0.056, hx) * smoothstep(0.074, 0.058, hx)
-                      * smoothstep(0.000, 0.048, hz);
+        vec3 faceSkin = diffuseColor.rgb;
+        float facialShade = clamp(browShade * 0.055 + underNoseShade * 0.065 + subJawShade * 0.125, 0.0, 0.18);
+        faceSkin *= mix(vec3(1.0), vec3(0.84, 0.75, 0.70), facialShade);
+        float dermalFlush = clamp(cheekWarm * 0.11 + noseWarm * 0.10 + earWarm * 0.16, 0.0, 0.20);
+        faceSkin = mix(faceSkin, faceSkin * vec3(1.05, 0.89, 0.84), dermalFlush);
+        faceSkin = mix(faceSkin, faceSkin * vec3(1.04, 0.84, 0.80), lipZone * 0.14);
 
-        // 4. Clean simplified ear contour + recessed concha & post-auricular cavity
-        float earZone = smoothstep(0.060, 0.068, hx)
-                      * smoothstep(1.650, 1.670, hy)
-                      * smoothstep(1.730, 1.708, hy)
-                      * smoothstep(-0.036, -0.016, hz)
-                      * smoothstep(0.024, 0.006, hz);
-        float earConcha = earZone * smoothstep(0.28, 0.90, abs(bnHead.x)) * (1.0 - smoothstep(0.072, 0.078, hx));
-        float earBackCavity = smoothstep(0.056, 0.066, hx)
-                            * smoothstep(1.654, 1.674, hy) * smoothstep(1.724, 1.706, hy)
-                            * exp(-0.5 * pow((hz + 0.026) / 0.010, 2.0))
-                            * smoothstep(0.10, -0.45, bnHead.z);
-        float earHelix = earZone * smoothstep(0.071, 0.077, hx);
-
-        // 5. Smooth sub-jawline & chin-to-neck transition matching mat_skin upperNeckJawShadow seamlessly
-        float subJaw = smoothstep(1.656, 1.610, hy)
-                     * smoothstep(0.16, -0.58, bnHead.y)
-                     * smoothstep(-0.028, 0.036, hz);
-
-        float headCrest = clamp(
-          noseBridge * 0.058 + browRidge * 0.042 + cheekPlane * 0.038 + chinPlane * 0.036 + jawEdge * 0.028 + earHelix * 0.032,
-          0.0,
-          0.085
-        );
-        float headCavity = clamp(
-          orbitalHollow * 0.165 + glabellaDip * 0.065 + noseSide * 0.075 + underNose * 0.140
-          + cheekHollow * 0.068 + templePlane * 0.045 + chinFold * 0.085
-          + earConcha * 0.175 + earBackCavity * 0.145 + subJaw * 0.165,
-          0.0,
-          0.24
-        );
-
-        vec3 headTone = diffuseColor.rgb * (1.0 + headCrest);
-        headTone *= mix(vec3(1.0), vec3(0.82, 0.75, 0.71), headCavity);
-        float headWarm = clamp(earHelix * 0.14 + noseBridge * 0.08 + isFrontFace * 0.03, 0.0, 0.16);
-        diffuseColor.rgb = mix(headTone, headTone * vec3(1.04, 0.90, 0.85), headWarm);`;
+        // Short athletic cropped hair with subtle crown depth & strand variation
+        float crownLift = smoothstep(1.66, 1.81, hy);
+        vec3 hairAlbedo = uHairColor * (0.86 + 0.18 * hairStrand) * (0.88 + 0.16 * crownLift);
+        // Soft scalp-shadow tint right along the clipper-fade margin
+        vec3 fadedScalp = mix(faceSkin * 0.86, hairAlbedo, smoothstep(0.0, 0.72, hairDensity));
+        diffuseColor.rgb = mix(faceSkin, mix(fadedScalp, hairAlbedo, smoothstep(0.35, 0.95, hairDensity)), hairMask);`;
 
       roughnessChunk = `#include <roughnessmap_fragment>
         float rhx = abs(vBindPos.x);
         float rhy = vBindPos.y;
         float rhz = vBindPos.z;
-        float headPlaneSpec = exp(-0.5 * pow(rhx / 0.010, 2.0)) * smoothstep(1.666, 1.678, rhy) * smoothstep(1.720, 1.702, rhy) * smoothstep(0.098, 0.116, rhz)
-                            + exp(-0.5 * pow((rhy - 1.729) / 0.008, 2.0)) * smoothstep(0.056, 0.038, rhx) * smoothstep(0.086, 0.106, rhz) * 0.75
-                            + exp(-0.5 * pow((rhx - 0.049) / 0.015, 2.0)) * exp(-0.5 * pow((rhy - 1.686) / 0.013, 2.0)) * smoothstep(0.032, 0.072, rhz) * 0.65;
-        float headCavityRough = exp(-0.5 * pow((rhx - 0.029) / 0.016, 2.0)) * exp(-0.5 * pow((rhy - 1.707) / 0.012, 2.0)) * smoothstep(0.082, 0.102, rhz)
-                              + smoothstep(1.656, 1.610, rhy) * smoothstep(0.16, -0.58, normalize(vBindNorm).y) * smoothstep(-0.028, 0.036, rhz);
-        // Unified skin roughness envelope (0.50–0.62) matching neck & body seamlessly
-        roughnessFactor = clamp(roughnessFactor - clamp(headPlaneSpec, 0.0, 1.0) * 0.042 + clamp(headCavityRough, 0.0, 1.0) * 0.042, 0.50, 0.62);`;
-      }
+        vec3 rHairEval = evalAthleticHair(vBindPos, uHairFade);
+        // Multi-zone athletic facial skin roughness: satin T-zone & lips, velvety cheeks/jaw, dry matte cropped hair
+        float tZone = (exp(-0.5 * pow(rhx / 0.018, 2.0)) * smoothstep(1.650, 1.668, rhy) * smoothstep(1.720, 1.696, rhy)
+                    + smoothstep(0.055, 0.018, rhx) * smoothstep(1.726, 1.744, rhy) * smoothstep(1.766, 1.748, rhy) * 0.65)
+                    * smoothstep(0.125, 0.155, rhz);
+        float lipSpec = exp(-0.5 * pow(rhx / 0.024, 2.0)) * exp(-0.5 * pow((rhy - 1.634) / 0.008, 2.0)) * smoothstep(0.140, 0.158, rhz);
+        float skinR = clamp(roughnessFactor - clamp(tZone * 0.065 + lipSpec * 0.095, 0.0, 0.11), 0.45, 0.61);
+        float hairR = clamp(0.84 + 0.09 * (1.0 - rHairEval.z), 0.82, 0.94);
+        roughnessFactor = mix(skinR, hairR, rHairEval.x * smoothstep(0.12, 0.85, rHairEval.y));`;
     } else if (slot === 'mat_arm_lower') {
       colorChunk = `#include <color_fragment>
+        // Track sloped athlete.glb forearm centerline (elbow z~-0.015 -> wrist z~+0.048)
+        float armT = clamp((vBindPos.y - 0.96) / 0.38, 0.0, 1.0);
+        float armCenterZ = mix(0.048, -0.015, armT);
+        float armZRel = vBindPos.z - armCenterZ;
         if (uKitMode > 0.5 && uKitMode < 1.5) {
           diffuseColor.rgb = uSleeveColor;
           // Forearm anatomical compression seam & subtle elbow flex crease darkening
-          float armSeam = exp(-0.5 * pow((vBindPos.z + 0.015) / 0.004, 2.0)) * smoothstep(1.00, 1.03, vBindPos.y);
-          float elbowFold = exp(-0.5 * pow((vBindPos.y - 1.24) / 0.045, 2.0)) * (0.5 + 0.5 * sin(vBindPos.y * 260.0));
+          float armSeam = exp(-0.5 * pow((armZRel + 0.012) / 0.0045, 2.0)) * smoothstep(0.99, 1.03, vBindPos.y);
+          float elbowFold = exp(-0.5 * pow((vBindPos.y - 1.23) / 0.045, 2.0)) * (0.5 + 0.5 * sin(vBindPos.y * 260.0));
           diffuseColor.rgb *= (1.0 - armSeam * 0.14 - elbowFold * 0.06);
           // Crisp wrist cuff ribbing, accent ring & double-needle hem stitch
-          float cuffStripe = smoothstep(1.030, 1.034, vBindPos.y) * smoothstep(1.044, 1.040, vBindPos.y);
-          float wristCuff = smoothstep(1.012, 0.996, vBindPos.y);
-          float cuffRib = 0.94 + 0.06 * sin(atan(vBindPos.z, abs(vBindPos.x) - 0.30 + 1e-4) * 32.0);
-          float cuffStitch = exp(-0.5 * pow((vBindPos.y - 1.014) / 0.0025, 2.0));
+          float cuffStripe = smoothstep(1.018, 1.022, vBindPos.y) * smoothstep(1.034, 1.030, vBindPos.y);
+          float wristCuff = smoothstep(1.004, 0.986, vBindPos.y);
+          float cuffRib = 0.94 + 0.06 * sin(atan(armZRel, abs(vBindPos.x) - 0.39 + 1e-4) * 32.0);
+          float cuffStitch = exp(-0.5 * pow((vBindPos.y - 1.006) / 0.0025, 2.0));
           diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, cuffStripe * 0.85);
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * cuffRib, wristCuff * 0.84);
           diffuseColor.rgb *= (1.0 - cuffStitch * 0.24);
         } else {
-          // Realistic athletic upper-arm & forearm muscle/tendon tonal sculpting
+          // Realistic athletic upper-arm & forearm muscle/tendon tonal sculpting calibrated to athlete.glb
           float isCleanFull = step(1.5, uKitMode);
-          float armSkinGrain = sin(vBindPos.y * 92.0 + abs(vBindPos.x) * 46.0) * sin(vBindPos.z * 85.0);
-          float bicepsSulcus = exp(-0.5 * pow((vBindPos.z + 0.002) / 0.0085, 2.0))
-                             * smoothstep(1.19, 1.25, vBindPos.y) * smoothstep(1.34, 1.28, vBindPos.y);
-          float brachioRidge = exp(-0.5 * pow((vBindPos.z - 0.018) / 0.016, 2.0))
-                             * smoothstep(1.03, 1.13, vBindPos.y) * smoothstep(1.23, 1.16, vBindPos.y);
-          float forearmSulcus = exp(-0.5 * pow((vBindPos.z - 0.004) / 0.009, 2.0))
-                              * smoothstep(1.01, 1.09, vBindPos.y) * smoothstep(1.21, 1.14, vBindPos.y);
-          float wristTendons = exp(-0.5 * pow((vBindPos.y - 1.01) / 0.042, 2.0))
-                             * pow(0.5 + 0.5 * sin((vBindPos.z - 0.008) * 260.0), 3.0);
-          float elbowCrease = exp(-0.5 * pow((vBindPos.y - 1.206) / 0.012, 2.0)) * smoothstep(0.005, 0.032, vBindPos.z);
-          float elbowBone = exp(-0.5 * pow((vBindPos.y - 1.205) / 0.032, 2.0)) * smoothstep(-0.004, -0.034, vBindPos.z);
-          float wristWarm = exp(-0.5 * pow((vBindPos.y - 0.968) / 0.035, 2.0)) * smoothstep(0.972, 1.005, vBindPos.y);
+          float armSkinGrain = sin(vBindPos.y * 92.0 + abs(vBindPos.x) * 46.0) * sin(armZRel * 85.0);
+          float bicepsSulcus = exp(-0.5 * pow((armZRel + 0.002) / 0.010, 2.0))
+                             * smoothstep(1.20, 1.26, vBindPos.y) * smoothstep(1.345, 1.29, vBindPos.y);
+          float brachioRidge = exp(-0.5 * pow((armZRel - 0.016) / 0.018, 2.0))
+                             * smoothstep(1.02, 1.12, vBindPos.y) * smoothstep(1.24, 1.16, vBindPos.y);
+          float forearmSulcus = exp(-0.5 * pow((armZRel - 0.002) / 0.010, 2.0))
+                              * smoothstep(1.00, 1.08, vBindPos.y) * smoothstep(1.21, 1.14, vBindPos.y);
+          float wristTendons = exp(-0.5 * pow((vBindPos.y - 1.005) / 0.042, 2.0))
+                             * pow(0.5 + 0.5 * sin(armZRel * 250.0), 3.0);
+          float elbowCrease = exp(-0.5 * pow((vBindPos.y - 1.225) / 0.014, 2.0)) * smoothstep(0.006, 0.032, armZRel);
+          float elbowBone = exp(-0.5 * pow((vBindPos.y - 1.225) / 0.032, 2.0)) * smoothstep(-0.006, -0.034, armZRel);
+          float wristWarm = exp(-0.5 * pow((vBindPos.y - 0.975) / 0.035, 2.0)) * smoothstep(0.965, 1.005, vBindPos.y);
 
           vec3 skinTone = diffuseColor.rgb * (0.988 + 0.014 * armSkinGrain);
-          skinTone *= (1.0 - bicepsSulcus * 0.075 - forearmSulcus * 0.060 - elbowCrease * 0.15 + brachioRidge * 0.035 + wristTendons * 0.025);
-          skinTone = mix(skinTone, skinTone * vec3(1.05, 0.88, 0.82), clamp(elbowBone * 0.28 + wristWarm * 0.10 + isCleanFull * 0.02, 0.0, 0.30));
+          skinTone *= (1.0 - bicepsSulcus * 0.075 - forearmSulcus * 0.060 - elbowCrease * 0.145 + brachioRidge * 0.035 + wristTendons * 0.025);
+          skinTone = mix(skinTone, skinTone * vec3(1.05, 0.88, 0.82), clamp(elbowBone * 0.26 + wristWarm * 0.10 + isCleanFull * 0.02, 0.0, 0.30));
           diffuseColor.rgb = skinTone;
         }`;
       roughnessChunk = `#include <roughnessmap_fragment>
+        float armTR = clamp((vBindPos.y - 0.96) / 0.38, 0.0, 1.0);
+        float armZRelR = vBindPos.z - mix(0.048, -0.015, armTR);
         if (uKitMode > 0.5 && uKitMode < 1.5) {
-          float armPrint = smoothstep(1.030, 1.034, vBindPos.y) * smoothstep(1.044, 1.040, vBindPos.y);
+          float armPrint = smoothstep(1.018, 1.022, vBindPos.y) * smoothstep(1.034, 1.030, vBindPos.y);
           roughnessFactor = mix(clamp(roughnessFactor, 0.82, 0.92), 0.76, armPrint * 0.8);
         } else {
-          float armHighlight = exp(-0.5 * pow((vBindPos.z - 0.018) / 0.016, 2.0)) * smoothstep(1.03, 1.13, vBindPos.y) * smoothstep(1.23, 1.16, vBindPos.y)
-                             + exp(-0.5 * pow((vBindPos.y - 1.205) / 0.028, 2.0)) * smoothstep(-0.005, -0.030, vBindPos.z);
-          float elbowCreaseR = exp(-0.5 * pow((vBindPos.y - 1.206) / 0.012, 2.0)) * smoothstep(0.005, 0.032, vBindPos.z);
+          float armHighlight = exp(-0.5 * pow((armZRelR - 0.016) / 0.018, 2.0)) * smoothstep(1.02, 1.12, vBindPos.y) * smoothstep(1.24, 1.16, vBindPos.y)
+                             + exp(-0.5 * pow((vBindPos.y - 1.225) / 0.030, 2.0)) * smoothstep(-0.006, -0.032, armZRelR);
+          float elbowCreaseR = exp(-0.5 * pow((vBindPos.y - 1.225) / 0.014, 2.0)) * smoothstep(0.006, 0.032, armZRelR);
           roughnessFactor = clamp(roughnessFactor - clamp(armHighlight, 0.0, 1.0) * 0.045 + elbowCreaseR * 0.045, 0.50, 0.62);
         }`;
     } else if (slot === 'mat_leg_lower') {
       colorChunk = `#include <color_fragment>
+        // Track sloped athlete.glb leg centerline (ankle |x|~0.178, z~-0.060 -> low thigh |x|~0.128, z~+0.008)
+        float legT = clamp((vBindPos.y - 0.10) / 0.56, 0.0, 1.0);
+        float legCenterX = mix(0.178, 0.128, legT);
+        float legCenterZ = mix(-0.060, 0.008, legT);
+        float legXRel = abs(vBindPos.x) - legCenterX;
+        float legZRel = vBindPos.z - legCenterZ;
         if (uKitMode > 0.5 && uKitMode < 1.5) {
           diffuseColor.rgb = uSpatsColor;
           // Knee articulation panel seam & subtle calf compression gradient
@@ -1208,11 +1374,11 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           float calfGrad = smoothstep(0.14, 0.46, vBindPos.y);
           diffuseColor.rgb *= (0.90 + 0.10 * calfGrad);
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, kneeRing * 0.42);
-          // Outer leg double stripe aligned continuously with shorts outer side vent
-          float legOuter = smoothstep(0.163, 0.168, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
-          float legPanel = smoothstep(0.158, 0.163, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
-          float legPin = smoothstep(0.154, 0.156, abs(vBindPos.x)) * smoothstep(0.160, 0.158, abs(vBindPos.x)) * smoothstep(0.13, 0.17, vBindPos.y);
-          float legSideMask = smoothstep(0.050, 0.024, abs(vBindPos.z));
+          // Outer leg double stripe aligned along sloped lateral centerline
+          float legOuter = smoothstep(0.036, 0.042, legXRel) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legPanel = smoothstep(0.030, 0.036, legXRel) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legPin = smoothstep(0.025, 0.028, legXRel) * smoothstep(0.032, 0.029, legXRel) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legSideMask = smoothstep(0.052, 0.024, abs(legZRel));
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, legPanel * legSideMask * 0.48);
           diffuseColor.rgb = mix(diffuseColor.rgb, uAccentColor, legOuter * legSideMask * 0.78);
           diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, legPin * legSideMask * 0.76);
@@ -1222,68 +1388,74 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark, ankleCuff * 0.82);
           diffuseColor.rgb *= (1.0 - ankleStitch * 0.24);
         } else {
-          // Realistic athletic thigh, knee, shin & calf anatomical sculpting
-          float legXRel = abs(vBindPos.x) - 0.122;
-          float legSkinGrain = sin(vBindPos.y * 78.0 + abs(vBindPos.x) * 48.0) * sin(vBindPos.z * 74.0);
-          float quadSweep = smoothstep(0.51, 0.63, vBindPos.y) * smoothstep(-0.01, 0.05, vBindPos.z);
-          float itbGroove = exp(-0.5 * pow((legXRel - 0.044) / 0.011, 2.0)) * smoothstep(0.50, 0.64, vBindPos.y);
-          float patella = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.032, 2.0)) * smoothstep(0.018, 0.052, vBindPos.z);
-          float patellaSides = exp(-0.5 * pow((abs(legXRel) - 0.026) / 0.010, 2.0)) * exp(-0.5 * pow((vBindPos.y - 0.492) / 0.026, 2.0)) * smoothstep(0.010, 0.042, vBindPos.z);
-          float kneeCrease = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.008, -0.044, vBindPos.z);
-          float tibialCrest = exp(-0.5 * pow(legXRel / 0.016, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, vBindPos.z);
-          float peronealGroove = exp(-0.5 * pow((legXRel - 0.032) / 0.010, 2.0)) * smoothstep(0.15, 0.24, vBindPos.y) * smoothstep(0.46, 0.38, vBindPos.y);
-          float calfBelly = exp(-0.5 * pow((vBindPos.y - 0.345) / 0.075, 2.0)) * smoothstep(-0.005, -0.042, vBindPos.z);
-          float achillesGroove = exp(-0.5 * pow((abs(legXRel) - 0.020) / 0.008, 2.0)) * smoothstep(0.118, 0.165, vBindPos.y) * smoothstep(0.28, 0.20, vBindPos.y) * smoothstep(-0.01, -0.042, vBindPos.z);
+          // Realistic athletic thigh, knee, shin & calf anatomical sculpting calibrated to athlete.glb
+          float legSkinGrain = sin(vBindPos.y * 78.0 + abs(vBindPos.x) * 48.0) * sin(legZRel * 74.0);
+          float quadSweep = smoothstep(0.51, 0.64, vBindPos.y) * smoothstep(-0.005, 0.052, legZRel);
+          float itbGroove = exp(-0.5 * pow((legXRel - 0.046) / 0.012, 2.0)) * smoothstep(0.50, 0.64, vBindPos.y);
+          float patella = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.032, 2.0)) * smoothstep(0.018, 0.054, legZRel);
+          float patellaSides = exp(-0.5 * pow((abs(legXRel) - 0.026) / 0.010, 2.0)) * exp(-0.5 * pow((vBindPos.y - 0.492) / 0.026, 2.0)) * smoothstep(0.010, 0.042, legZRel);
+          float kneeCrease = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.010, -0.044, legZRel);
+          float tibialCrest = exp(-0.5 * pow(legXRel / 0.016, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, legZRel);
+          float peronealGroove = exp(-0.5 * pow((legXRel - 0.034) / 0.011, 2.0)) * smoothstep(0.15, 0.24, vBindPos.y) * smoothstep(0.46, 0.38, vBindPos.y);
+          float calfBelly = exp(-0.5 * pow((vBindPos.y - 0.345) / 0.075, 2.0)) * smoothstep(-0.008, -0.044, legZRel);
+          float achillesGroove = exp(-0.5 * pow((abs(legXRel) - 0.020) / 0.008, 2.0)) * smoothstep(0.118, 0.165, vBindPos.y) * smoothstep(0.28, 0.20, vBindPos.y) * smoothstep(-0.010, -0.042, legZRel);
 
           vec3 legTone = diffuseColor.rgb * (0.988 + 0.014 * legSkinGrain);
-          legTone *= (1.0 + quadSweep * 0.030 - itbGroove * 0.065 - kneeCrease * 0.155 - patellaSides * 0.055 + tibialCrest * 0.045 - peronealGroove * 0.055 + calfBelly * 0.025 - achillesGroove * 0.070);
-          legTone = mix(legTone, legTone * vec3(1.05, 0.88, 0.82), clamp(patella * 0.26 + calfBelly * 0.06, 0.0, 0.28));
+          legTone *= (1.0 + quadSweep * 0.030 - itbGroove * 0.065 - kneeCrease * 0.150 - patellaSides * 0.055 + tibialCrest * 0.045 - peronealGroove * 0.055 + calfBelly * 0.025 - achillesGroove * 0.070);
+          legTone = mix(legTone, legTone * vec3(1.05, 0.88, 0.82), clamp(patella * 0.25 + calfBelly * 0.06, 0.0, 0.28));
           diffuseColor.rgb = legTone;
         }`;
       roughnessChunk = `#include <roughnessmap_fragment>
+        float legTR = clamp((vBindPos.y - 0.10) / 0.56, 0.0, 1.0);
+        float legXRelR = abs(vBindPos.x) - mix(0.178, 0.128, legTR);
+        float legZRelR = vBindPos.z - mix(-0.060, 0.008, legTR);
         if (uKitMode > 0.5 && uKitMode < 1.5) {
-          float legPrint = smoothstep(0.163, 0.168, abs(vBindPos.x)) * smoothstep(0.050, 0.024, abs(vBindPos.z)) * smoothstep(0.13, 0.17, vBindPos.y);
+          float legPrint = smoothstep(0.036, 0.042, legXRelR) * smoothstep(0.052, 0.024, abs(legZRelR)) * smoothstep(0.13, 0.17, vBindPos.y);
           roughnessFactor = mix(clamp(roughnessFactor, 0.82, 0.92), 0.76, legPrint * 0.8);
         } else {
-          float legXRelR = abs(vBindPos.x) - 0.122;
-          float legRidgeR = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.034, 2.0)) * smoothstep(0.018, 0.050, vBindPos.z)
-                          + exp(-0.5 * pow(legXRelR / 0.018, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, vBindPos.z);
-          float kneeCreaseR = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.008, -0.044, vBindPos.z);
+          float legRidgeR = exp(-0.5 * pow((vBindPos.y - 0.495) / 0.034, 2.0)) * smoothstep(0.018, 0.052, legZRelR)
+                          + exp(-0.5 * pow(legXRelR / 0.018, 2.0)) * smoothstep(0.13, 0.22, vBindPos.y) * smoothstep(0.46, 0.36, vBindPos.y) * smoothstep(0.015, 0.044, legZRelR);
+          float kneeCreaseR = exp(-0.5 * pow((vBindPos.y - 0.492) / 0.016, 2.0)) * smoothstep(-0.010, -0.044, legZRelR);
           roughnessFactor = clamp(roughnessFactor - clamp(legRidgeR, 0.0, 1.0) * 0.045 + kneeCreaseR * 0.045, 0.50, 0.62);
         }`;
     } else if (slot === 'mat_skin') {
       colorChunk = `#include <color_fragment>
-        // 1. Neck sternocleidomastoid (SCM), sub-jawline transition shadow & suprasternal notch (y = 1.54..1.70)
+        // 1. Neck sternocleidomastoid (SCM), sub-jawline transition shadow & suprasternal notch (y = 1.535..1.61)
         float isNeck = smoothstep(1.535, 1.565, vBindPos.y);
         float scmDist = abs(abs(vBindPos.x) - max(0.0, vBindPos.y - 1.545) * 0.30);
         float scmRidge = exp(-0.5 * pow(scmDist / 0.007, 2.0)) * smoothstep(0.01, 0.045, vBindPos.z) * isNeck;
         float sternalNotch = exp(-0.5 * pow(abs(vBindPos.x) / 0.016, 2.0)) * exp(-0.5 * pow((vBindPos.y - 1.568) / 0.018, 2.0)) * smoothstep(0.025, 0.052, vBindPos.z) * isNeck;
-        float upperNeckJawShadow = smoothstep(1.592, 1.638, vBindPos.y) * smoothstep(-0.025, 0.035, vBindPos.z) * isNeck;
+        float upperNeckJawShadow = smoothstep(1.585, 1.610, vBindPos.y) * smoothstep(-0.020, 0.045, vBindPos.z) * isNeck;
 
-        // 2. Hand, wrist, knuckles & finger-joint anatomy (|x| > 0.27, y = 0.80..0.986)
-        float isHandZone = smoothstep(0.26, 0.30, abs(vBindPos.x)) * smoothstep(0.78, 0.81, vBindPos.y) * smoothstep(1.00, 0.97, vBindPos.y);
-        float wristCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.006, 2.0)) * smoothstep(0.065, 0.040, vBindPos.z) * isHandZone;
-        float handTendons = pow(0.5 + 0.5 * sin((vBindPos.z - 0.065) * 260.0), 3.0)
-                          * smoothstep(0.95, 0.92, vBindPos.y) * smoothstep(0.875, 0.895, vBindPos.y)
-                          * smoothstep(0.320, 0.348, abs(vBindPos.x)) * isHandZone;
-        float knuckles = (exp(-0.5 * pow((vBindPos.y - 0.885) / 0.013, 2.0)) * 0.92
-                        + exp(-0.5 * pow((vBindPos.y - 0.844) / 0.010, 2.0)) * 0.72
-                        + exp(-0.5 * pow((vBindPos.y - 0.818) / 0.008, 2.0)) * 0.55) * smoothstep(0.312, 0.344, abs(vBindPos.x)) * isHandZone;
-        float fingerJointCreases = (exp(-0.5 * pow((vBindPos.y - 0.864) / 0.0045, 2.0)) * 0.75
-                                  + exp(-0.5 * pow((vBindPos.y - 0.831) / 0.0040, 2.0)) * 0.68) * isHandZone;
-        float fingerWarmth = smoothstep(0.855, 0.805, vBindPos.y) * isHandZone;
+        // 2. Hand, wrist, knuckles & finger-joint anatomy calibrated to athlete.glb (|x| 0.39..0.504, y 0.783..0.976, z 0.034..0.192)
+        float isHandZone = smoothstep(0.36, 0.40, abs(vBindPos.x)) * smoothstep(0.77, 0.80, vBindPos.y) * smoothstep(0.99, 0.96, vBindPos.y);
+        float dorsalFace = smoothstep(0.20, 0.65, abs(normalize(vBindNorm).x));
+        float wristCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.0065, 2.0)) * smoothstep(0.11, 0.05, vBindPos.z) * isHandZone;
+        float handTendons = pow(0.5 + 0.5 * sin((vBindPos.z - 0.085) * 240.0), 3.0)
+                          * smoothstep(0.955, 0.920, vBindPos.y) * smoothstep(0.870, 0.892, vBindPos.y)
+                          * dorsalFace * isHandZone;
+        float knuckles = (exp(-0.5 * pow((vBindPos.y - 0.878) / 0.013, 2.0)) * 0.92
+                        + exp(-0.5 * pow((vBindPos.y - 0.838) / 0.010, 2.0)) * 0.72
+                        + exp(-0.5 * pow((vBindPos.y - 0.810) / 0.008, 2.0)) * 0.55) * dorsalFace * isHandZone;
+        float fingerJointCreases = (exp(-0.5 * pow((vBindPos.y - 0.858) / 0.0045, 2.0)) * 0.72
+                                  + exp(-0.5 * pow((vBindPos.y - 0.824) / 0.0040, 2.0)) * 0.65) * isHandZone;
+        float fingerWarmth = smoothstep(0.855, 0.798, vBindPos.y) * isHandZone;
 
-        // 3. Ankle & dorsal foot anatomy (y < 0.12)
+        // 3. Ankle & dorsal foot anatomy calibrated to athlete.glb (|x| 0.152..0.296 around center 0.215, y < 0.115, z -0.112..0.144)
         float isFootZone = smoothstep(0.125, 0.095, vBindPos.y);
-        float ankXRel = abs(abs(vBindPos.x) - 0.130);
-        float malleolus = exp(-0.5 * pow((vBindPos.y - 0.066) / 0.016, 2.0)) * smoothstep(0.016, 0.032, ankXRel) * exp(-0.5 * pow(vBindPos.z / 0.022, 2.0)) * isFootZone;
-        float instepTendons = pow(0.5 + 0.5 * sin((abs(vBindPos.x) - 0.130) * 320.0), 3.0)
-                            * smoothstep(0.01, 0.04, vBindPos.z) * smoothstep(0.12, 0.09, vBindPos.z) * smoothstep(0.018, 0.048, vBindPos.y) * isFootZone;
-        float toeWarm = smoothstep(0.10, 0.16, vBindPos.z) * isFootZone;
+        float footCenterX = 0.215;
+        float ankXRel = abs(abs(vBindPos.x) - footCenterX);
+        float malleolus = exp(-0.5 * pow((vBindPos.y - 0.070) / 0.016, 2.0))
+                        * smoothstep(0.018, 0.036, ankXRel)
+                        * exp(-0.5 * pow((vBindPos.z + 0.052) / 0.024, 2.0)) * isFootZone;
+        float instepTendons = pow(0.5 + 0.5 * sin((abs(vBindPos.x) - footCenterX) * 280.0), 3.0)
+                            * smoothstep(-0.03, 0.01, vBindPos.z) * smoothstep(0.10, 0.06, vBindPos.z)
+                            * smoothstep(0.018, 0.052, vBindPos.y) * isFootZone;
+        float toeWarm = smoothstep(0.075, 0.135, vBindPos.z) * isFootZone;
 
         vec3 skinBase = diffuseColor.rgb;
-        skinBase *= (1.0 + scmRidge * 0.032 - sternalNotch * 0.095 - upperNeckJawShadow * 0.12 - wristCrease * 0.105 - fingerJointCreases * 0.10 + handTendons * 0.028 + malleolus * 0.035 + instepTendons * 0.025);
-        float warmAmt = clamp(knuckles * 0.30 + fingerWarmth * 0.16 + malleolus * 0.16 + toeWarm * 0.18 + isNeck * 0.05, 0.0, 0.34);
+        skinBase *= (1.0 + scmRidge * 0.032 - sternalNotch * 0.095 - upperNeckJawShadow * 0.115 - wristCrease * 0.10 - fingerJointCreases * 0.095 + handTendons * 0.028 + malleolus * 0.035 + instepTendons * 0.025);
+        float warmAmt = clamp(knuckles * 0.28 + fingerWarmth * 0.16 + malleolus * 0.16 + toeWarm * 0.18 + isNeck * 0.05, 0.0, 0.34);
         diffuseColor.rgb = mix(skinBase, skinBase * vec3(1.05, 0.87, 0.81), warmAmt);
         // Analytical fwidth()-sharp crew-neck collar band on mat_skin so the ENTIRE visible
         // neck is 100% pure mat_skin and the mat_skin<->mat_rashguard seam sits hidden inside
@@ -1299,9 +1471,9 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         vec3 skCollarCol = uPanelDark * skCollarRib * (1.0 - skBevel * 0.32 - skColSeam * 0.24);
         diffuseColor.rgb = mix(diffuseColor.rgb, skCollarCol, skInCollar);`;
       roughnessChunk = `#include <roughnessmap_fragment>
-        float rkMalleolus = exp(-0.5 * pow((vBindPos.y - 0.066) / 0.018, 2.0)) * smoothstep(0.015, 0.032, abs(abs(vBindPos.x) - 0.130));
-        float rkKnuckle = exp(-0.5 * pow((vBindPos.y - 0.885) / 0.015, 2.0)) * smoothstep(0.26, 0.31, abs(vBindPos.x));
-        float rkCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.008, 2.0)) * smoothstep(0.26, 0.30, abs(vBindPos.x));
+        float rkMalleolus = exp(-0.5 * pow((vBindPos.y - 0.070) / 0.018, 2.0)) * smoothstep(0.018, 0.036, abs(abs(vBindPos.x) - 0.215)) * exp(-0.5 * pow((vBindPos.z + 0.052) / 0.026, 2.0));
+        float rkKnuckle = exp(-0.5 * pow((vBindPos.y - 0.878) / 0.015, 2.0)) * smoothstep(0.38, 0.42, abs(vBindPos.x));
+        float rkCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.008, 2.0)) * smoothstep(0.38, 0.42, abs(vBindPos.x));
         roughnessFactor = clamp(roughnessFactor - clamp(rkMalleolus + rkKnuckle, 0.0, 1.0) * 0.045 + rkCrease * 0.045, 0.50, 0.62);
         float skRCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float skRCollarD = vBindPos.y - skRCollarY;
@@ -1310,19 +1482,19 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         roughnessFactor = mix(roughnessFactor, 0.88, skRInCollar);`;
     } else if (slot === 'mat_palm') {
       colorChunk = `#include <color_fragment>
-        // Natural palmar & inter-phalangeal finger crease shading + subtle warm ochre knuckle/pad flush
-        float palmCrease1 = exp(-0.5 * pow((vBindPos.y - 0.902) / 0.004, 2.0)) * smoothstep(0.055, 0.115, vBindPos.z);
-        float palmCrease2 = exp(-0.5 * pow((vBindPos.z - (0.088 - (vBindPos.y - 0.91) * 0.45)) / 0.004, 2.0)) * smoothstep(0.88, 0.93, vBindPos.y);
-        float fingerFlexCreases = exp(-0.5 * pow((vBindPos.y - 0.864) / 0.0038, 2.0)) * 0.85
-                                + exp(-0.5 * pow((vBindPos.y - 0.832) / 0.0035, 2.0)) * 0.78;
-        float padFlush = smoothstep(0.850, 0.805, vBindPos.y);
+        // Natural palmar & inter-phalangeal finger crease shading + subtle warm ochre pad flush (athlete.glb z 0.038..0.194)
+        float palmCrease1 = exp(-0.5 * pow((vBindPos.y - 0.896) / 0.0045, 2.0)) * smoothstep(0.058, 0.125, vBindPos.z);
+        float palmCrease2 = exp(-0.5 * pow((vBindPos.z - (0.102 - (vBindPos.y - 0.905) * 0.45)) / 0.0045, 2.0)) * smoothstep(0.875, 0.930, vBindPos.y);
+        float fingerFlexCreases = exp(-0.5 * pow((vBindPos.y - 0.858) / 0.0040, 2.0)) * 0.85
+                                + exp(-0.5 * pow((vBindPos.y - 0.824) / 0.0036, 2.0)) * 0.78;
+        float padFlush = smoothstep(0.848, 0.798, vBindPos.y);
         diffuseColor.rgb *= (1.0 - palmCrease1 * 0.095 - palmCrease2 * 0.085 - fingerFlexCreases * 0.115);
         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.05, 0.88, 0.83), clamp(padFlush * 0.22, 0.0, 0.26));`;
     } else if (slot === 'mat_sole') {
       colorChunk = `#include <color_fragment>
-        // Plantar arch relief & slight heel/ball callous warmth
-        float archLift = exp(-0.5 * pow((vBindPos.z - 0.032) / 0.028, 2.0));
-        float heelBall = smoothstep(-0.005, -0.045, vBindPos.z) + smoothstep(0.075, 0.118, vBindPos.z);
+        // Plantar arch relief & slight heel/ball warmth calibrated to athlete.glb sole (z -0.108..0.143)
+        float archLift = exp(-0.5 * pow((vBindPos.z - 0.005) / 0.030, 2.0));
+        float heelBall = smoothstep(-0.030, -0.075, vBindPos.z) + smoothstep(0.055, 0.112, vBindPos.z);
         diffuseColor.rgb *= (0.94 + 0.08 * archLift);
         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.04, 0.93, 0.89), clamp(heelBall * 0.16, 0.0, 0.20));`;
     } else if (slot === 'mat_rashguard') {
@@ -1538,16 +1710,25 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
       slot === 'mat_arm_lower' ||
       slot === 'mat_leg_lower';
 
+    const skinWeightExpr =
+      slot === 'mat_head'
+        ? '(1.0 - evalAthleticHair(vBindPos, uHairFade).x)'
+        : slot === 'mat_arm_lower' || slot === 'mat_leg_lower'
+          ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)'
+          : slot === 'mat_skin'
+            ? '(1.0 - (1.0 - smoothstep(-max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0)))) * smoothstep(-0.028 - max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), -0.025 + max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x))))'
+            : '1.0';
+
     const wrapSkinSnippet = isSkinLike
       ? `
-        // Warm subsurface wrap-scatter along shadow terminator (replaces flat brown emissive fog)
+        // Warm subsurface wrap-scatter along shadow terminator (suppressed on cropped hair & fabric)
         vec3 nWrap = normalize(vWorldNormAO);
         vec3 vWrap = normalize(cameraPosition - vWorldPosAO);
         vec3 keyDirW = normalize(vec3(2.5, 3.8, 3.1));
         vec3 rimDirW = normalize(vec3(-2.6, 2.15, -3.2));
         float skinNDL = dot(nWrap, keyDirW);
         float wrapMask = smoothstep(-0.55, 0.35, skinNDL) * (1.0 - smoothstep(0.22, 0.88, skinNDL));
-        float skinWeight = ${slot === 'mat_arm_lower' || slot === 'mat_leg_lower' ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : slot === 'mat_skin' ? '(1.0 - (1.0 - smoothstep(-max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0)))) * smoothstep(-0.028 - max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), -0.025 + max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x))))' : '1.0'};
+        float skinWeight = ${skinWeightExpr};
         vec3 sssTint = vec3(0.92, 0.35, 0.19);
         reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * wrapMask * 0.15 * skinWeight;
         // Controlled grazing rim edge separation (suppressed on key-lit faces to prevent blown-out thighs/forearms/cheeks)
@@ -1557,7 +1738,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float rimScale = clamp(uRimIntensity / 1.35, 0.0, 1.5);
         vec3 skinRimCol = mix(diffuseColor.rgb * vec3(0.98, 0.68, 0.52), vec3(0.68, 0.82, 0.98), 0.34);
         reflectedLight.indirectDiffuse += skinRimCol * rimPower * rimDirMask * 0.13 * rimScale * skinWeight;
-        reflectedLight.indirectDiffuse += (diffuseColor.rgb * 0.45 + vec3(0.22, 0.30, 0.42)) * rimPower * rimDirMask * 0.16 * rimScale * (1.0 - skinWeight);
+        reflectedLight.indirectDiffuse += (diffuseColor.rgb * 0.45 + vec3(0.22, 0.30, 0.42)) * rimPower * rimDirMask * 0.15 * rimScale * (1.0 - skinWeight);
       `
       : slot === 'mat_rashguard'
         ? `
@@ -1607,8 +1788,19 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         reflectedLight.directSpecular *= mix(1.0, capAo, 0.82);
       }`;
 
-    // Blend Multires Level 3 -> Level 0 baked tangent-space normal map on GLB athlete skin-like slots
+    // Blend Multires Level 3 -> Level 0 baked tangent-space normal map on athlete skin-like slots
     // using the exact Schüler cotangent frame (eliminates skewed tangents / neck UV banding).
+    const headHairNormalAddon =
+      slot === 'mat_head'
+        ? `
+        vec3 _nHair = evalAthleticHair(vBindPos, uHairFade);
+        float _nHairM = _nHair.x * _nHair.y;
+        float _sA = sin(abs(vBindPos.x) * 380.0 + (vBindPos.z - 0.045) * 140.0 + vBindPos.y * 90.0);
+        float _sB = cos(vBindPos.y * 440.0 + (vBindPos.z - 0.045) * 280.0);
+        vec3 hairGrain = (T * (_sA * invmax) + B * (_sB * invmax)) * (0.055 * _nHairM);
+        perturb = mix(perturb, perturb * 0.40 + hairGrain, _nHairM);`
+        : '';
+
     const applyBakedNormalChunk = hasBakedNormal && isSkinLike
       ? `#include <normal_fragment_maps>
       {
@@ -1623,11 +1815,12 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
         vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
         float invmax = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-8));
-        // Subtle calibrated strength: crisp deltoids/clavicles/face without quantization banding on neck
-        float bakeStrength = ${(slot === 'mat_arm_lower' || slot === 'mat_leg_lower') ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 0.34)' : slot === 'mat_head' ? '0.24' : '0.22'};
+        // Calibrated strength: crisp sculpted facial planes, deltoids & clavicles without neck banding
+        float bakeStrength = ${(slot === 'mat_arm_lower' || slot === 'mat_leg_lower') ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 0.34)' : slot === 'mat_head' ? '0.28' : '0.22'};
         vec3 perturb = (T * (bakedTS.x * invmax) + B * (bakedTS.y * invmax)) * bakeStrength;
+        ${headHairNormalAddon}
         float plen = length(perturb);
-        if (plen > 0.25) perturb *= 0.25 / plen;
+        if (plen > 0.26) perturb *= 0.26 / plen;
         normal = normalize(nBase + perturb);
       }`
       : slot === 'mat_rashguard' && hasBakedNormal && hasNeckSkinTex
@@ -1663,8 +1856,21 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         : '#include <normal_fragment_maps>';
 
     const sheenNeckChunk =
-      slot === 'mat_rashguard'
+      slot === 'mat_head'
         ? `#include <lights_physical_fragment>
+        {
+          vec3 _hh = evalAthleticHair(vBindPos, uHairFade);
+          float _hhM = _hh.x * smoothstep(0.12, 0.85, _hh.y);
+          #ifdef USE_CLEARCOAT
+            material.clearcoat *= (1.0 - _hhM);
+          #endif
+          #ifdef USE_SHEEN
+            material.sheenColor = mix(material.sheenColor, uHairColor * 0.50 + vec3(0.06, 0.07, 0.08), _hhM);
+            material.sheenRoughness = mix(material.sheenRoughness, 0.62, _hhM);
+          #endif
+        }`
+        : slot === 'mat_rashguard'
+          ? `#include <lights_physical_fragment>
         {
           float _shCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _shCollarD = vBindPos.y - _shCollarY;
@@ -1678,8 +1884,8 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
             material.clearcoat = 0.07 * _shSkinM;
           #endif
         }`
-        : slot === 'mat_skin'
-          ? `#include <lights_physical_fragment>
+          : slot === 'mat_skin'
+            ? `#include <lights_physical_fragment>
         {
           float _skCCY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _skCCD = vBindPos.y - _skCCY;
@@ -1693,7 +1899,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
             material.sheenRoughness = mix(material.sheenRoughness, 0.70, _skInCol);
           #endif
         }`
-          : '#include <lights_physical_fragment>';
+            : '#include <lights_physical_fragment>';
 
     const iblNeckChunk =
       slot === 'mat_rashguard'
@@ -1767,6 +1973,7 @@ export function createFighterRig(
 
   const boneDqR = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 1));
   const boneDqD = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 0));
+  const jointDrivers = createJointDeformDrivers();
 
   const sharedUniforms: UniformBag = {
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
@@ -1774,6 +1981,8 @@ export function createFighterRig(
     uLimbScale: { value: cfg.limbThicknessScale },
     uRimIntensity: { value: cfg.rimIntensity },
     uSkinColor: { value: new THREE.Color(pal.skin) },
+    uHairColor: { value: new THREE.Color(pal.hair) },
+    uHairFade: { value: pal.hairFadeHeight ?? 0.0 },
     uSleeveColor: { value: new THREE.Color(pal.sleeve) },
     uSpatsColor: { value: new THREE.Color(pal.spats) },
     uPanelDark: { value: new THREE.Color(pal.panelDark) },
@@ -1787,6 +1996,12 @@ export function createFighterRig(
     uSelfR: { value: selfR },
     uBoneDqR: { value: boneDqR },
     uBoneDqD: { value: boneDqD },
+    uShoulderL: { value: jointDrivers.shoulderL },
+    uShoulderR: { value: jointDrivers.shoulderR },
+    uHipL: { value: jointDrivers.hipL },
+    uHipR: { value: jointDrivers.hipR },
+    uKneeL: { value: jointDrivers.kneeL },
+    uKneeR: { value: jointDrivers.kneeR },
   };
 
   const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial; slot: MaterialSlotName }> = [];
@@ -1802,7 +2017,7 @@ export function createFighterRig(
       mat = new THREE.MeshPhysicalMaterial({
         color: new THREE.Color(pal.skin),
         normalMap: tex.skinNormal,
-        normalScale: new THREE.Vector2(0.10, 0.10),
+        normalScale: new THREE.Vector2(0.15, 0.15),
         roughnessMap: tex.skinRough,
         roughness: 0.58,
         metalness: 0.0,
@@ -1906,7 +2121,6 @@ export function createFighterRig(
       mat,
       slot,
       sharedUniforms,
-      Boolean(asset.isGlbAthlete),
       tex.athleteNormal ?? null,
       tex.skinNormal,
       tex.skinRough
@@ -1947,13 +2161,14 @@ export function createFighterRig(
     }
   });
 
-  // Precompute rest-pose inverse quaternions & positions in exact JOINTS_0 order for zero-drift rigid DQS
-  const restQuatsInv = skeletonBones.map((b) => {
+  // Precompute rest-pose quaternions, inverses & positions in exact JOINTS_0 order for zero-drift rigid DQS + PSD
+  const restQuats = skeletonBones.map((b) => {
     const seg = asset.meta.segments[b.name];
     if (!seg) return new THREE.Quaternion();
     const [x, y, z, w] = seg.restQuaternionXYZW;
-    return new THREE.Quaternion(x, y, z, w).normalize().invert();
+    return new THREE.Quaternion(x, y, z, w).normalize();
   });
+  const restQuatsInv = restQuats.map((q) => q.clone().invert());
   const restPositions = skeletonBones.map((b) => {
     const seg = asset.meta.segments[b.name];
     return seg ? new THREE.Vector3(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]) : new THREE.Vector3();
@@ -1977,12 +2192,8 @@ export function createFighterRig(
         0.5 * (-tx * _dqQ.x - ty * _dqQ.y - tz * _dqQ.z)
       );
     }
+    updateJointDeformDrivers(jointDrivers, skeletonBones, restQuats, restQuatsInv);
   };
-
-  // Skip procedural nail plates on anatomical CC0 GLB hands/feet (they have sculpted digits/toes)
-  const nailDetails = asset.isGlbAthlete
-    ? { updatePalette() {}, dispose() {} }
-    : attachHandFootDetails(bonesByName, pal);
 
   return {
     group,
@@ -2062,12 +2273,13 @@ export function createFighterRig(
       sharedUniforms.uLimbScale.value = nextCfg.limbThicknessScale;
       sharedUniforms.uRimIntensity.value = nextCfg.rimIntensity;
       sharedUniforms.uSkinColor.value.set(np.skin);
+      sharedUniforms.uHairColor.value.set(np.hair);
+      sharedUniforms.uHairFade.value = np.hairFadeHeight ?? 0.0;
       sharedUniforms.uSleeveColor.value.set(np.sleeve);
       sharedUniforms.uSpatsColor.value.set(np.spats);
       sharedUniforms.uPanelDark.value.set(np.panelDark);
       sharedUniforms.uStripeColor.value.set(np.stripe);
       sharedUniforms.uAccentColor.value.set(np.accent);
-      nailDetails.updatePalette(np);
 
       for (const { mat, slot } of createdMaterials) {
         if (slot === 'mat_rashguard') {
@@ -2088,11 +2300,12 @@ export function createFighterRig(
           mat.clearcoatRoughness = 0.50;
           mat.sheen = isLong ? 0.45 : 0.22;
           mat.sheenRoughness = isLong ? 0.70 : 0.72;
-          mat.sheenColor.copy(
-            isLong
-              ? new THREE.Color(np.accent).lerp(new THREE.Color('#dbe8ff'), 0.35)
-              : new THREE.Color('#c9724e')
-          );
+          if (isLong) {
+            _scratchColorA.set(np.accent).lerp(_scratchColorB.set('#dbe8ff'), 0.35);
+            mat.sheenColor.copy(_scratchColorA);
+          } else {
+            mat.sheenColor.set('#c9724e');
+          }
           mat.envMapIntensity = isLong ? 0.32 : 0.24;
           mat.needsUpdate = true;
         } else if (slot === 'mat_skin' || slot === 'mat_head') {
@@ -2105,7 +2318,6 @@ export function createFighterRig(
       }
     },
     dispose() {
-      nailDetails.dispose();
       for (const { mat } of createdMaterials) mat.dispose();
       for (const a of axesHelpers) {
         a.parent?.remove(a);

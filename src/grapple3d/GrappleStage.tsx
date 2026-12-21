@@ -421,8 +421,8 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
             liveFrame = resolveFrameCollisions(liveFrame, st.config.limbThicknessScale, 4);
           }
           if (st.mirror) liveFrame = mirrorFrame(liveFrame);
-          rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale));
-          rigsRef.current[1].applyPose(solvePlayerPose(liveFrame[1], assetRef.meta.segments, st.config.limbThicknessScale));
+          rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale, liveFrame[1]));
+          rigsRef.current[1].applyPose(solvePlayerPose(liveFrame[1], assetRef.meta.segments, st.config.limbThicknessScale, liveFrame[0]));
           rigsRef.current[0].updateAoCapsules(liveFrame[0], liveFrame[1], st.config.limbThicknessScale);
           rigsRef.current[1].updateAoCapsules(liveFrame[1], liveFrame[0], st.config.limbThicknessScale);
           studio.updateFrameContact(liveFrame, computeFrameCentroid(liveFrame));

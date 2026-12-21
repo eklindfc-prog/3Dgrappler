@@ -34,6 +34,11 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
+function smoothstep01(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
 function safeUnit(v: THREE.Vector3, fallback = new THREE.Vector3(0, 1, 0)): THREE.Vector3 {
   const len = v.length();
   return len > 1e-8 ? v.clone().divideScalar(len) : fallback.clone();
@@ -190,7 +195,8 @@ function clampParentAxisTwist(
 export function solvePlayerPose(
   jm: PlayerJoints,
   meta: Record<string, SegmentMetaEntry>,
-  thicknessScale = 0.92
+  thicknessScale = 0.92,
+  oppJm?: PlayerJoints | null
 ): SolvedPlayerPose {
   const out: SolvedPlayerPose = {};
   const ts = clamp(thicknessScale, 0.78, 1.22);
@@ -213,9 +219,40 @@ export function solvePlayerPose(
   const twistSinSq = 1 - twistCos * twistCos;
   const waistTwistBoost = 1 + 0.085 * Math.min(1, twistSinSq);
 
+  const sides: Array<['Left' | 'Right', 'L' | 'R']> = [['Left', 'L'], ['Right', 'R']];
+  const qPelvisRest = restQuatFromMeta(meta, 'pelvis');
+  const qChestRest = restQuatFromMeta(meta, 'chest');
+  const qNeckRest = restQuatFromMeta(meta, 'neck');
+  const qHeadRest = restQuatFromMeta(meta, 'head');
+
+  // Natural cervical coupling: split bounded gaze turn smoothly across neck (<=18°) and head (<=32°)
   const yNeck = safeUnit(jm.Head.clone().sub(jm.Neck));
-  const qNeck = makeBasisQuat(yNeck, zChest);
-  const qHead = makeBasisQuat(yNeck, zChest);
+  const zChestPerp = safeUnit(reject(zChest, yNeck), zChest);
+  let zHeadHint = zChestPerp.clone();
+  if (oppJm) {
+    const oppTarget = oppJm.Head.clone().multiplyScalar(0.55).addScaledVector(oppJm.Core, 0.45);
+    const toOpp = oppTarget.sub(jm.Head);
+    const oppDist = toOpp.length();
+    const gazePerp = reject(toOpp, yNeck);
+    const gazeLen = gazePerp.length();
+    if (gazeLen > 1e-4) {
+      const gazeUnit = gazePerp.divideScalar(gazeLen);
+      const fwdDot = gazeUnit.dot(zChestPerp);
+      // Gate smoothly by distance, non-vertical separation, and front/side hemisphere (zero ±180° flips)
+      const wDist = smoothstep01(0.10, 0.30, oppDist);
+      const wPerp = smoothstep01(0.06, 0.22, gazeLen);
+      const wHemisphere = smoothstep01(-0.22, 0.38, fwdDot);
+      const gazeWeight = wDist * wPerp * wHemisphere * 0.72;
+      if (gazeWeight > 1e-4) {
+        zHeadHint = safeUnit(
+          zChestPerp.clone().multiplyScalar(1 - gazeWeight).addScaledVector(gazeUnit, gazeWeight),
+          zChestPerp
+        );
+      }
+    }
+  }
+  const qNeck = transportSwingTwist(qChest, qChestRest, qNeckRest, yNeck, zHeadHint, 18, 0.40);
+  const qHead = transportSwingTwist(qNeck, qNeckRest, qHeadRest, yNeck, zHeadHint, 32, 0.85);
 
   out.pelvis = {
     position: hipMid.clone(),
@@ -247,10 +284,6 @@ export function solvePlayerPose(
     scale: new THREE.Vector3(1, 1, 1),
   };
 
-  const sides: Array<['Left' | 'Right', 'L' | 'R']> = [['Left', 'L'], ['Right', 'R']];
-  const qPelvisRest = restQuatFromMeta(meta, 'pelvis');
-  const qChestRest = restQuatFromMeta(meta, 'chest');
-
   for (const [side, tag] of sides) {
     const S = jm[`${side}Shoulder` as JointName];
     const E = jm[`${side}Elbow` as JointName];
@@ -265,9 +298,17 @@ export function solvePlayerPose(
 
     const vWh = H.clone().sub(W); const uWh = safeUnit(vWh, uFa);
     const palmPerp = reject(F.clone().sub(H), uWh);
-    const zPalm = palmPerp.length() > 0.01
-      ? safeUnit(palmPerp)
-      : (bendMag > 0.05 ? safeUnit(bendArm) : zChest.clone());
+    const palmMag = palmPerp.length();
+    const zPalmFallback = bendMag > 0.05 ? safeUnit(bendArm) : safeUnit(reject(zChest, uWh), zChest);
+    let zPalm: THREE.Vector3;
+    if (palmMag > 1e-5) {
+      const pUnit = palmPerp.clone().divideScalar(palmMag);
+      const wPalm = smoothstep01(0.008, 0.045, palmMag);
+      const fbAligned = pUnit.dot(zPalmFallback) < -0.85 ? zPalmFallback.clone().negate() : zPalmFallback;
+      zPalm = safeUnit(pUnit.multiplyScalar(wPalm).addScaledVector(fbAligned, 1 - wPalm), zPalmFallback);
+    } else {
+      zPalm = zPalmFallback;
+    }
 
     let hintArm = reject(zPalm, uUa);
     if (hintArm.length() < 0.15) hintArm = reject(zChest, uUa);
@@ -294,18 +335,25 @@ export function solvePlayerPose(
     // Hinge elbow: keep |axialTwist| <= 20° (safely inside ±25° anatomical limit)
     const qFa = transportSwingTwist(qUa, qUaRest, qFaRest, uFa, zFaHint, 20, 0.55);
     // Pronation/supination wrist: keep |axialTwist| <= 68° (safely inside ±75° anatomical limit)
-    const qHand = transportSwingTwist(qFa, qFaRest, qHandRest, uWh, zPalm, 68, 1.0);
+    const qHand = transportSwingTwist(qFa, qFaRest, qHandRest, uWh, zPalm, 68, 0.94);
+
+    // Subtle cross-sectional volume preservation in deep elbow flexion & shoulder elevation (Y length untouched)
+    const elbowFlex = clamp(1 - uUa.dot(uFa), 0, 2);
+    const shoulderElev = clamp(uUa.dot(yChest) + 0.93, 0, 1.9);
+    const armVolBoost = 1 + 0.052 * smoothstep01(0.35, 1.55, elbowFlex);
+    const upperArmVolBoost =
+      armVolBoost * (1 + 0.036 * smoothstep01(0.30, 1.38, shoulderElev));
 
     const hs = clamp(F.distanceTo(W) / meta[`hand_${tag}`].restLength, 0.88, 1.08);
     out[`upper_arm_${tag}`] = {
       position: S.clone(),
       quaternion: qUa,
-      scale: new THREE.Vector3(ts, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.45, 1.75), ts),
+      scale: new THREE.Vector3(ts * upperArmVolBoost, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.45, 1.75), ts * upperArmVolBoost),
     };
     out[`forearm_${tag}`] = {
       position: E.clone(),
       quaternion: qFa,
-      scale: new THREE.Vector3(ts, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.45, 1.75), ts),
+      scale: new THREE.Vector3(ts * armVolBoost, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.45, 1.75), ts * armVolBoost),
     };
     out[`hand_${tag}`] = {
       position: W.clone(),
@@ -314,6 +362,7 @@ export function solvePlayerPose(
     };
   }
 
+  let maxHipFlex01 = 0;
   for (const [side, tag] of sides) {
     const Hip = jm[`${side}Hip` as JointName];
     const K = jm[`${side}Knee` as JointName];
@@ -362,22 +411,35 @@ export function solvePlayerPose(
     // Ankle twist clamp about shin rest +Y axis: |axialTwist| <= 30° (safely inside ±35°)
     const qFoot = clampParentAxisTwist(qSh, qShRest, qFootRest, qFootWant, 30);
 
+    // Subtle cross-sectional volume preservation in deep knee & hip flexion (Y length strictly untouched)
+    const kneeFlex = clamp(1 - uTh.dot(uSh), 0, 2);
+    const hipFlexRaw = clamp(uTh.dot(zPelvis) + Math.max(0, uTh.dot(yPelvis) + 0.95) * 0.5, 0, 1.6);
+    const hipFlex01 = smoothstep01(0.24, 1.15, hipFlexRaw);
+    if (hipFlex01 > maxHipFlex01) maxHipFlex01 = hipFlex01;
+    const legVolBoost = 1 + 0.052 * smoothstep01(0.35, 1.55, kneeFlex);
+    const thighVolBoost = legVolBoost * (1 + 0.040 * hipFlex01);
+
     const fs = clamp(Toe.distanceTo(Heel) / meta[`foot_${tag}`].restLength, 0.85, 1.12);
     out[`thigh_${tag}`] = {
       position: Hip.clone(),
       quaternion: qTh,
-      scale: new THREE.Vector3(ts, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.45, 1.75), ts),
+      scale: new THREE.Vector3(ts * thighVolBoost, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.45, 1.75), ts * thighVolBoost),
     };
     out[`shin_${tag}`] = {
       position: K.clone(),
       quaternion: qSh,
-      scale: new THREE.Vector3(ts, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.45, 1.75), ts),
+      scale: new THREE.Vector3(ts * legVolBoost, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.45, 1.75), ts * legVolBoost),
     };
     out[`foot_${tag}`] = {
       position: A.clone(),
       quaternion: qFoot,
       scale: new THREE.Vector3(fs, fs, fs),
     };
+  }
+
+  // Stabilize anterior-posterior pelvis volume during deep guard / hip tuck flexion
+  if (maxHipFlex01 > 1e-4) {
+    out.pelvis.scale.z = ts * (1 + 0.032 * maxHipFlex01);
   }
 
   return out;
