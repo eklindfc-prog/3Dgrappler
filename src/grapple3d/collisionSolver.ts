@@ -50,21 +50,21 @@ function getCapsules(s: number): CapsuleSpec[] {
   const existing = CAPSULE_CACHE.get(key);
   if (existing) return existing;
   const specs: CapsuleSpec[] = [
-    { a: 'Core', b: 'Neck', radius: 0.105 * s, isChest: true },
-    { a: 'Core', b: 'LeftShoulder', radius: 0.092 * s, isChest: true },
-    { a: 'Core', b: 'RightShoulder', radius: 0.092 * s, isChest: true },
-    { a: 'LeftHip', b: 'RightHip', radius: 0.096 * s, isChest: false },
-    { a: 'Head', b: 'Head', radius: 0.090, isChest: false },
-    { a: 'LeftShoulder', b: 'LeftElbow', radius: 0.050 * s, isChest: false },
-    { a: 'RightShoulder', b: 'RightElbow', radius: 0.050 * s, isChest: false },
-    { a: 'LeftElbow', b: 'LeftWrist', radius: 0.039 * s, isChest: false },
-    { a: 'RightElbow', b: 'RightWrist', radius: 0.039 * s, isChest: false },
-    { a: 'LeftHip', b: 'LeftKnee', radius: 0.076 * s, isChest: false },
-    { a: 'RightHip', b: 'RightKnee', radius: 0.076 * s, isChest: false },
-    { a: 'LeftKnee', b: 'LeftAnkle', radius: 0.049 * s, isChest: false },
-    { a: 'RightKnee', b: 'RightAnkle', radius: 0.049 * s, isChest: false },
-    { a: 'LeftAnkle', b: 'LeftToe', radius: 0.032, isChest: false },
-    { a: 'RightAnkle', b: 'RightToe', radius: 0.032, isChest: false },
+    { a: 'Core', b: 'Neck', radius: 0.112 * s, isChest: true },
+    { a: 'Core', b: 'LeftShoulder', radius: 0.100 * s, isChest: true },
+    { a: 'Core', b: 'RightShoulder', radius: 0.100 * s, isChest: true },
+    { a: 'LeftHip', b: 'RightHip', radius: 0.108 * s, isChest: false },
+    { a: 'Head', b: 'Head', radius: 0.115, isChest: false },
+    { a: 'LeftShoulder', b: 'LeftElbow', radius: 0.058 * s, isChest: false },
+    { a: 'RightShoulder', b: 'RightElbow', radius: 0.058 * s, isChest: false },
+    { a: 'LeftElbow', b: 'LeftWrist', radius: 0.054, isChest: false },
+    { a: 'RightElbow', b: 'RightWrist', radius: 0.054, isChest: false },
+    { a: 'LeftHip', b: 'LeftKnee', radius: 0.098, isChest: false },
+    { a: 'RightHip', b: 'RightKnee', radius: 0.098, isChest: false },
+    { a: 'LeftKnee', b: 'LeftAnkle', radius: 0.064, isChest: false },
+    { a: 'RightKnee', b: 'RightAnkle', radius: 0.064, isChest: false },
+    { a: 'LeftAnkle', b: 'LeftToe', radius: 0.036, isChest: false },
+    { a: 'RightAnkle', b: 'RightToe', radius: 0.036, isChest: false },
   ];
   CAPSULE_CACHE.set(key, specs);
   return specs;
@@ -339,6 +339,36 @@ export function resolveFrameCollisions(
   }
 
   for (let pi = 0; pi < 2; pi++) {
+    writeChestForward(p[pi], _zFwd[pi]);
+    enforceSelfArmTorsoClearance(p[pi], _zFwd[pi], thicknessScale, 0.015, 4);
+    // Sync Hand/Fingers rigidly to current solved Wrist BEFORE pair contact polish
+    // so palm+finger centroid clearance evaluates exact post-PBD world positions.
+    const sidesInit: Array<'Left' | 'Right'> = ['Left', 'Right'];
+    for (const s of sidesInit) {
+      const wristK = `${s}Wrist` as JointName;
+      const handK = `${s}Hand` as JointName;
+      const fingK = `${s}Fingers` as JointName;
+      _dw.subVectors(p[pi][wristK], frame[pi][wristK]);
+      p[pi][handK].copy(frame[pi][handK]).add(_dw);
+      p[pi][fingK].copy(frame[pi][fingK]).add(_dw);
+
+      // Keep own palm/fingers outside own skull (prevents buried hands in tight defensive frames)
+      const minSelfHandHeadD = 0.148;
+      segSegClosestScratch(p[pi][handK], p[pi][fingK], p[pi].Head, p[pi].Head);
+      _diff.subVectors(_pa, _pb);
+      const hhD = _diff.length();
+      if (hhD < minSelfHandHeadD && hhD > 1e-5) {
+        const push = minSelfHandHeadD - hhD;
+        _nAb.copy(_diff).divideScalar(hhD);
+        p[pi][wristK].addScaledVector(_nAb, push);
+        p[pi][handK].addScaledVector(_nAb, push);
+        p[pi][fingK].addScaledVector(_nAb, push);
+      }
+    }
+  }
+  enforcePairContactPolish(p, thicknessScale, 12);
+
+  for (let pi = 0; pi < 2; pi++) {
     const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
     for (const s of sides) {
       const wristK = `${s}Wrist` as JointName;
@@ -366,4 +396,329 @@ export function resolveFrameCollisions(
   }
 
   return p;
+}
+
+/**
+ * Strictly mirror-symmetric self arm-vs-torso capsule clearance guard.
+ * Arcs elbows, forearms, and wrists cleanly outside the athlete's own chest
+ * capsule (Core -> Neck) while keeping shoulders anchored and bone lengths intact.
+ * Zero allocations (reuses module scratch vectors).
+ */
+export function enforceSelfArmTorsoClearance(
+  pl: PlayerJoints,
+  chestForward: THREE.Vector3,
+  thicknessScale = 0.92,
+  margin = 0.015,
+  iterations = 4
+): void {
+  const chestR = 0.105 * thicknessScale;
+  const uaR = 0.050 * thicknessScale;
+  const faR = 0.039 * thicknessScale;
+  const minUaD = chestR + uaR + margin;
+  const minFaD = chestR + faR + margin;
+
+  const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
+  for (const side of sides) {
+    const sh = pl[`${side}Shoulder` as JointName];
+    const el = pl[`${side}Elbow` as JointName];
+    const wr = pl[`${side}Wrist` as JointName];
+    const uaLen = el.distanceTo(sh);
+    const faLen = wr.distanceTo(el);
+
+    for (let it = 0; it < iterations; it++) {
+      // 1. Forearm (Elbow -> Wrist) vs Chest (Core -> Neck)
+      const faHit = segSegClosestScratch(pl.Core, pl.Neck, el, wr);
+      _diff.subVectors(_pb, _pa);
+      const faDist = _diff.length();
+      if (faDist < minFaD) {
+        const pen = minFaD - faDist;
+        if (faDist > 1e-5) {
+          _rawN.copy(_diff).divideScalar(faDist);
+        } else {
+          _rawN.copy(chestForward);
+        }
+        // Bias gently outward along chest-forward when arm dives near torso centerline
+        const fwdBias = 1 - smoothstep(0.015, 0.075, faDist);
+        const facingFwd = smoothstep(-0.35, 0.25, _rawN.dot(chestForward));
+        _nAb.copy(_rawN).addScaledVector(chestForward, fwdBias * (0.35 + 0.65 * facingFwd));
+        safeUnitInto(_nAb, chestForward.x, chestForward.y, chestForward.z);
+
+        const tc = faHit.tc;
+        const wEl = 1 - tc;
+        const wWr = tc;
+        const wSum = Math.max(1e-6, wEl * wEl + wWr * wWr);
+        el.addScaledVector(_nAb, pen * (wEl / wSum) * 1.05);
+        wr.addScaledVector(_nAb, pen * (wWr / wSum) * 1.05);
+      }
+
+      // 2. Upper arm (Shoulder -> Elbow) vs Chest (Core -> Neck), keeping Shoulder anchored
+      segSegClosestScratch(pl.Core, pl.Neck, sh, el);
+      _diff.subVectors(_pb, _pa);
+      const uaDist = _diff.length();
+      if (uaDist < minUaD) {
+        const pen = minUaD - uaDist;
+        if (uaDist > 1e-5) {
+          _rawN.copy(_diff).divideScalar(uaDist);
+        } else {
+          _rawN.copy(chestForward);
+        }
+        const fwdBias = 1 - smoothstep(0.015, 0.075, uaDist);
+        const facingFwd = smoothstep(-0.35, 0.25, _rawN.dot(chestForward));
+        _nAb.copy(_rawN).addScaledVector(chestForward, fwdBias * (0.35 + 0.65 * facingFwd));
+        safeUnitInto(_nAb, chestForward.x, chestForward.y, chestForward.z);
+        el.addScaledVector(_nAb, pen * 0.95);
+      }
+
+      // 3. Re-project Elbow and Wrist onto original bone lengths around anchored Shoulder
+      if (uaLen > 1e-5) {
+        _dv.subVectors(el, sh);
+        const cl = _dv.length();
+        if (cl > 1e-5) el.copy(sh).addScaledVector(_dv, uaLen / cl);
+      }
+      if (faLen > 1e-5) {
+        _dv.subVectors(wr, el);
+        const cl = _dv.length();
+        if (cl > 1e-5) wr.copy(el).addScaledVector(_dv, faLen / cl);
+      }
+
+      if (el.y < 0.02) el.y = 0.02;
+      if (wr.y < 0.02) wr.y = 0.02;
+    }
+
+    // 4. Mirror-symmetric self forearm/wrist-vs-head guard so a fighter's own hand never buries into their skull
+    const minSelfFaHeadD = 0.115 + 0.052;
+    const shF = sh;
+    const elF = el;
+    const wrF = wr;
+    const faF = segSegClosestScratch(elF, wrF, pl.Head, pl.Head);
+    _diff.subVectors(_pa, _pb);
+    const faHD = _diff.length();
+    if (faHD < minSelfFaHeadD && faHD > 1e-5) {
+      const pen = minSelfFaHeadD - faHD;
+      _nAb.copy(_diff).divideScalar(faHD);
+      const tc = faF.sc;
+      wrF.addScaledVector(_nAb, pen * (0.45 + 0.55 * tc));
+      elF.addScaledVector(_nAb, pen * 0.25 * (1 - tc));
+      if (faLen > 1e-5) {
+        _dv.subVectors(wrF, elF);
+        const cl = _dv.length();
+        if (cl > 1e-5) wrF.copy(elF).addScaledVector(_dv, faLen / cl);
+      }
+      if (uaLen > 1e-5) {
+        _dv.subVectors(elF, shF);
+        const cl = _dv.length();
+        if (cl > 1e-5) elF.copy(shF).addScaledVector(_dv, uaLen / cl);
+      }
+    }
+  }
+}
+
+/**
+ * Subtle, strictly Jacobi-symmetric contact polish preventing:
+ *   1. Hand/wrist-vs-hand deep overlap & forearm-vs-opponent-head clipping
+ *   2. Opponent shin/knee-vs-thigh clipping
+ *   3. Head-vs-opponent-shoulder/thigh wedging
+ * Zero allocations; preserves NORMAL/MIRROR parity to machine epsilon.
+ */
+// Reusable scratch vectors for palm+finger centroid clearance
+const _handCentA = new THREE.Vector3();
+const _handCentB = new THREE.Vector3();
+
+function enforcePairContactPolish(
+  p: [PlayerJoints, PlayerJoints],
+  s: number,
+  iterations = 12
+): void {
+  // Calibrated to actual athlete.glb mesh surface thickness + 6..8 mm safety margin
+  const headR = 0.115;
+  const forearmR = 0.054;
+  const handR = 0.055;
+  const thighR = 0.098;
+  const shinR = 0.064;
+  const shoulderR = 0.086 * s;
+
+  const minHandHandD = handR * 2 + 0.010;      // 0.120 m between palm+finger centroids (>= 10 mm gap)
+  const faHeadD = headR + forearmR + 0.012;    // 0.181 m
+  const shinThighD = thighR + shinR + 0.010;   // 0.172 m
+  const headShD = headR + shoulderR + 0.010;   // 0.204 m
+  const headThD = headR + thighR + 0.010;      // 0.223 m
+
+  const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
+
+  const accPush = (
+    pIdx: 0 | 1,
+    kA: ActiveJoint,
+    kB: ActiveJoint | null,
+    t: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    amt: number
+  ) => {
+    if (kB === null) {
+      _acc[pIdx][kA].x += nx * amt;
+      _acc[pIdx][kA].y += ny * amt;
+      _acc[pIdx][kA].z += nz * amt;
+      _wt[pIdx][kA] += 1;
+      return;
+    }
+    const w0 = 1 - t;
+    const w1 = t;
+    const ws = Math.max(1e-6, w0 * w0 + w1 * w1);
+    const s0 = (w0 / ws) * amt;
+    const s1 = (w1 / ws) * amt;
+    _acc[pIdx][kA].x += nx * s0;
+    _acc[pIdx][kA].y += ny * s0;
+    _acc[pIdx][kA].z += nz * s0;
+    _wt[pIdx][kA] += 1;
+    _acc[pIdx][kB].x += nx * s1;
+    _acc[pIdx][kB].y += ny * s1;
+    _acc[pIdx][kB].z += nz * s1;
+    _wt[pIdx][kB] += 1;
+  };
+
+  const applyAcc = () => {
+    for (let pi = 0; pi < 2; pi++) {
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
+        if (_wt[pi][k] > 0) {
+          const invW = 1 / _wt[pi][k];
+          const prevX = p[pi][k].x;
+          const prevY = p[pi][k].y;
+          const prevZ = p[pi][k].z;
+          p[pi][k].x += Math.max(-0.045, Math.min(0.045, _acc[pi][k].x * invW));
+          p[pi][k].y += Math.max(-0.045, Math.min(0.045, _acc[pi][k].y * invW));
+          p[pi][k].z += Math.max(-0.045, Math.min(0.045, _acc[pi][k].z * invW));
+          if (p[pi][k].y < 0.02) p[pi][k].y = 0.02;
+          // Carry hand/fingers rigidly with wrist delta so palm+finger centroid clearance converges
+          if (k === 'LeftWrist' || k === 'RightWrist') {
+            const dx = p[pi][k].x - prevX;
+            const dy = p[pi][k].y - prevY;
+            const dz = p[pi][k].z - prevZ;
+            const hk: JointName = k === 'LeftWrist' ? 'LeftHand' : 'RightHand';
+            const fk: JointName = k === 'LeftWrist' ? 'LeftFingers' : 'RightFingers';
+            p[pi][hk].x += dx;
+            p[pi][hk].y += dy;
+            p[pi][hk].z += dz;
+            p[pi][fk].x += dx;
+            p[pi][fk].y += dy;
+            p[pi][fk].z += dz;
+          }
+        }
+      }
+    }
+  };
+
+  const clearAcc = () => {
+    for (let pi = 0; pi < 2; pi++) {
+      for (let ki = 0; ki < ACTIVE_JOINTS.length; ki++) {
+        const k = ACTIVE_JOINTS[ki];
+        _acc[pi][k].set(0, 0, 0);
+        _wt[pi][k] = 0;
+      }
+    }
+  };
+
+  for (let it = 0; it < iterations; it++) {
+    // Pass A: Forearm-vs-Head, Shin-vs-Thigh, Head-vs-Shoulder/Thigh (Jacobi-symmetric)
+    clearAcc();
+    for (const pair of [[0, 1], [1, 0]] as const) {
+      const aIdx = pair[0];
+      const bIdx = pair[1];
+      const pA = p[aIdx];
+      const pB = p[bIdx];
+
+      for (const sA of sides) {
+        const elA = `${sA}Elbow` as ActiveJoint;
+        const wrA = `${sA}Wrist` as ActiveJoint;
+        const knA = `${sA}Knee` as ActiveJoint;
+        const anA = `${sA}Ankle` as ActiveJoint;
+        const shA = `${sA}Shoulder` as ActiveJoint;
+        const hpA = `${sA}Hip` as ActiveJoint;
+
+        // Forearm (a) vs Head (b)
+        const faH = segSegClosestScratch(pA[elA], pA[wrA], pB.Head, pB.Head);
+        _diff.subVectors(_pa, _pb);
+        let d = _diff.length();
+        if (d < faHeadD && d > 1e-5) {
+          const pen = (faHeadD - d) * 0.68;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(aIdx, elA, wrA, faH.sc, nx, ny, nz, pen * 0.72);
+          accPush(bIdx, 'Head', null, 0, -nx, -ny, -nz, pen * 0.28);
+        }
+
+        // Shin (a) vs Thigh (b)
+        for (const sB of sides) {
+          const hpB = `${sB}Hip` as ActiveJoint;
+          const knB = `${sB}Knee` as ActiveJoint;
+          const st = segSegClosestScratch(pA[knA], pA[anA], pB[hpB], pB[knB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < shinThighD && d > 1e-5) {
+            const pen = (shinThighD - d) * 0.65;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, knA, anA, st.sc, nx, ny, nz, pen * 0.58);
+            accPush(bIdx, hpB, knB, st.tc, -nx, -ny, -nz, pen * 0.42);
+          }
+        }
+
+        // Head (b) vs Shoulder (a) / Thigh (a) wedging
+        _diff.subVectors(pB.Head, pA[shA]);
+        d = _diff.length();
+        if (d < headShD && d > 1e-5) {
+          const pen = (headShD - d) * 0.60;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(bIdx, 'Head', null, 0, nx, ny, nz, pen * 0.72);
+          accPush(aIdx, shA, null, 0, -nx, -ny, -nz, pen * 0.28);
+        }
+
+        const ht = segSegClosestScratch(pB.Head, pB.Head, pA[hpA], pA[knA]);
+        _diff.subVectors(_pa, _pb);
+        d = _diff.length();
+        if (d < headThD && d > 1e-5) {
+          const pen = (headThD - d) * 0.60;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(bIdx, 'Head', null, 0, nx, ny, nz, pen * 0.65);
+          accPush(aIdx, hpA, knA, ht.tc, -nx, -ny, -nz, pen * 0.35);
+        }
+      }
+    }
+    applyAcc();
+
+    // Pass B: Dedicated Jacobi-symmetric palm+finger centroid clearance (never diluted by Pass A)
+    // Sum displacements directly (instead of averaging by count) when multiple hands overlap.
+    clearAcc();
+    for (const pair of [[0, 1], [1, 0]] as const) {
+      const aIdx = pair[0];
+      const bIdx = pair[1];
+      const pA = p[aIdx];
+      const pB = p[bIdx];
+      for (const sA of sides) {
+        const wrA = `${sA}Wrist` as ActiveJoint;
+        const fingAK = `${sA}Fingers` as JointName;
+        const handAK = `${sA}Hand` as JointName;
+        _handCentA.copy(pA[handAK]).add(pA[fingAK]).multiplyScalar(0.5);
+        for (const sB of sides) {
+          const fingBK = `${sB}Fingers` as JointName;
+          const handBK = `${sB}Hand` as JointName;
+          _handCentB.copy(pB[handBK]).add(pB[fingBK]).multiplyScalar(0.5);
+          _diff.subVectors(_handCentA, _handCentB);
+          const d = _diff.length();
+          if (d < minHandHandD && d > 1e-5) {
+            const pen = (minHandHandD - d) * 0.58;
+            const inv = 1 / d;
+            _acc[aIdx][wrA].x += _diff.x * inv * pen;
+            _acc[aIdx][wrA].y += _diff.y * inv * pen;
+            _acc[aIdx][wrA].z += _diff.z * inv * pen;
+            _wt[aIdx][wrA] = 1; // keep exact summed push across multiple overlapping hands
+          }
+        }
+      }
+    }
+    applyAcc();
+  }
 }

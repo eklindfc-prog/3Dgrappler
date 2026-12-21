@@ -3,6 +3,9 @@ export type KitStyle = 'short' | 'long' | 'clean';
 export type QualityMode = 'auto' | 'mobile' | 'high' | 'ultra';
 export type ResolvedQuality = 'mobile' | 'high' | 'ultra';
 
+/** Feature flag controlling swap from procedural/v9.1 athlete mesh to anatomical CC0 GLB (set false for instant fallback). */
+export const USE_GLB_ATHLETE = true;
+
 export interface PlayerPalette {
   rashguard: string;
   sleeve: string;

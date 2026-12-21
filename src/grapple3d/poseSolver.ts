@@ -27,6 +27,8 @@ export interface SegmentTransform {
 export type SolvedPlayerPose = Record<string, SegmentTransform>;
 
 const _tmpM = new THREE.Matrix4();
+const _UNIT_Y = new THREE.Vector3(0, 1, 0);
+const _UNIT_X = new THREE.Vector3(1, 0, 0);
 
 function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
@@ -54,6 +56,137 @@ function makeBasisQuat(yAxis: THREE.Vector3, zHint: THREE.Vector3): THREE.Quater
   return new THREE.Quaternion().setFromRotationMatrix(_tmpM);
 }
 
+function restQuatFromMeta(meta: Record<string, SegmentMetaEntry>, name: string): THREE.Quaternion {
+  const entry = meta[name];
+  if (!entry) return new THREE.Quaternion();
+  const [x, y, z, w] = entry.restQuaternionXYZW;
+  return new THREE.Quaternion(x, y, z, w).normalize();
+}
+
+function swingAlign(
+  fromUnit: THREE.Vector3,
+  toUnit: THREE.Vector3,
+  fallbackPerp: THREE.Vector3
+): THREE.Quaternion {
+  const d = clamp(fromUnit.dot(toUnit), -1, 1);
+  if (d > 0.999999) return new THREE.Quaternion();
+  if (d < -0.999999) {
+    let ax = reject(fallbackPerp, fromUnit);
+    if (ax.lengthSq() < 1e-8) {
+      const fb = Math.abs(fromUnit.x) < 0.9 ? _UNIT_X : new THREE.Vector3(0, 0, 1);
+      ax = reject(fb, fromUnit);
+    }
+    ax.normalize();
+    return new THREE.Quaternion().setFromAxisAngle(ax, Math.PI);
+  }
+  return new THREE.Quaternion().setFromUnitVectors(fromUnit, toUnit);
+}
+
+/**
+ * Signed twist angle (radians in [-PI, PI]) of relative quaternion `qRel`
+ * decomposed around unit axis `axis`.
+ */
+function signedTwistRad(qRel: THREE.Quaternion, axis: THREE.Vector3): number {
+  const proj = qRel.x * axis.x + qRel.y * axis.y + qRel.z * axis.z;
+  const len = Math.hypot(proj, qRel.w);
+  if (len < 1e-8) return 0;
+  let ang = 2 * Math.atan2(proj, qRel.w);
+  if (ang > Math.PI) ang -= 2 * Math.PI;
+  if (ang < -Math.PI) ang += 2 * Math.PI;
+  return ang;
+}
+
+/**
+ * Parallel-transport / swing-twist propagation from parent bone to child bone.
+ * Preserves exact bind-pose local frame offsets (restQuat) with zero 180-deg
+ * up-vector flips and strictly bounds relative axial twist to [-maxTwistDeg, +maxTwistDeg].
+ */
+function transportSwingTwist(
+  qP: THREE.Quaternion,
+  qPRest: THREE.Quaternion,
+  qCRest: THREE.Quaternion,
+  uChildTarget: THREE.Vector3,
+  zTargetHint: THREE.Vector3 | null,
+  maxTwistDeg: number,
+  twistBlend = 1.0
+): THREE.Quaternion {
+  const dP = qP.clone().multiply(qPRest.clone().invert()).normalize();
+  const qTrans = dP.clone().multiply(qCRest).normalize();
+  const uTrans = _UNIT_Y.clone().applyQuaternion(qTrans).normalize();
+  const pX = _UNIT_X.clone().applyQuaternion(qP);
+  const qSwing = swingAlign(uTrans, uChildTarget, pX);
+  const qBase = qSwing.multiply(qTrans).normalize();
+
+  if (maxTwistDeg <= 0 || !zTargetHint || twistBlend <= 1e-4) {
+    return qBase;
+  }
+
+  const qWant = makeBasisQuat(uChildTarget, zTargetHint);
+  const dWant = qWant.clone().multiply(qCRest.clone().invert()).normalize();
+  const qRel = dP.clone().invert().multiply(dWant).normalize();
+  const restAxis = _UNIT_Y.clone().applyQuaternion(qCRest).normalize();
+  const rawTwist = signedTwistRad(qRel, restAxis);
+  const maxRad = (maxTwistDeg * Math.PI) / 180;
+  // Continuous on S^1 (no 2*maxRad snap across +-180 deg) and exact 1:1 inside [-maxRad, +maxRad]
+  const scaled = rawTwist * twistBlend;
+  let clampedTwist: number;
+  if (Math.abs(scaled) <= maxRad) {
+    clampedTwist = scaled;
+  } else {
+    const tWrap = (Math.PI - Math.abs(scaled)) / Math.max(1e-6, Math.PI - maxRad);
+    clampedTwist = Math.sign(scaled) * maxRad * clamp(tWrap, 0, 1);
+  }
+
+  return new THREE.Quaternion().setFromAxisAngle(uChildTarget, clampedTwist).multiply(qBase).normalize();
+}
+
+/**
+ * Clamps the relative axial twist (around parent's rest +Y axis) of a desired
+ * child orientation `qWant` (used for shin->foot ankle twist bounds without
+ * distorting natural plantarflexion/dorsiflexion swing).
+ */
+function clampParentAxisTwist(
+  qP: THREE.Quaternion,
+  qPRest: THREE.Quaternion,
+  qCRest: THREE.Quaternion,
+  qWant: THREE.Quaternion,
+  maxTwistDeg: number
+): THREE.Quaternion {
+  const dP = qP.clone().multiply(qPRest.clone().invert()).normalize();
+  const dC = qWant.clone().multiply(qCRest.clone().invert()).normalize();
+  const qRel = dP.clone().invert().multiply(dC).normalize();
+  const parentRestAxis = _UNIT_Y.clone().applyQuaternion(qPRest).normalize();
+
+  const proj = qRel.x * parentRestAxis.x + qRel.y * parentRestAxis.y + qRel.z * parentRestAxis.z;
+  const tLen = Math.hypot(proj, qRel.w);
+  let qTwist: THREE.Quaternion;
+  if (tLen < 1e-8) {
+    qTwist = new THREE.Quaternion();
+  } else {
+    qTwist = new THREE.Quaternion(
+      (parentRestAxis.x * proj) / tLen,
+      (parentRestAxis.y * proj) / tLen,
+      (parentRestAxis.z * proj) / tLen,
+      qRel.w / tLen
+    );
+  }
+  const qSwing = qRel.clone().multiply(qTwist.clone().invert()).normalize();
+
+  const rawAng = signedTwistRad(qTwist, parentRestAxis);
+  const maxRad = (maxTwistDeg * Math.PI) / 180;
+  let clampedAng: number;
+  if (Math.abs(rawAng) <= maxRad) {
+    clampedAng = rawAng;
+  } else {
+    const tWrap = (Math.PI - Math.abs(rawAng)) / Math.max(1e-6, Math.PI - maxRad);
+    clampedAng = Math.sign(rawAng) * maxRad * clamp(tWrap, 0, 1);
+  }
+  const qTwistClamped = new THREE.Quaternion().setFromAxisAngle(parentRestAxis, clampedAng);
+
+  const qRelClamped = qSwing.multiply(qTwistClamped).normalize();
+  return dP.multiply(qRelClamped).multiply(qCRest).normalize();
+}
+
 export function solvePlayerPose(
   jm: PlayerJoints,
   meta: Record<string, SegmentMetaEntry>,
@@ -73,9 +206,12 @@ export function solvePlayerPose(
   const zChest = safeUnit(new THREE.Vector3().crossVectors(xSh, yChest), zPelvis);
   const qChest = makeBasisQuat(yChest, zChest);
 
-  // Smooth 50/50 waist twist blend prevents hard torso steps in deep spinal twists
+  // Smooth 50/50 waist twist blend + mild twist-volume compensation prevents pinching in deep axial twists
   const zWaist = safeUnit(zPelvis.clone().add(zChest), zPelvis);
   const qWaist = makeBasisQuat(yPelvis, zWaist);
+  const twistCos = clamp(zPelvis.dot(zChest), -1, 1);
+  const twistSinSq = 1 - twistCos * twistCos;
+  const waistTwistBoost = 1 + 0.085 * Math.min(1, twistSinSq);
 
   const yNeck = safeUnit(jm.Head.clone().sub(jm.Neck));
   const qNeck = makeBasisQuat(yNeck, zChest);
@@ -89,7 +225,7 @@ export function solvePlayerPose(
   out.waist = {
     position: hipMid.clone(),
     quaternion: qWaist,
-    scale: new THREE.Vector3(ts, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.75, 1.32), ts),
+    scale: new THREE.Vector3(ts * waistTwistBoost, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.75, 1.32), ts * waistTwistBoost),
   };
   out.chest = {
     position: jm.Core.clone(),
@@ -112,6 +248,8 @@ export function solvePlayerPose(
   };
 
   const sides: Array<['Left' | 'Right', 'L' | 'R']> = [['Left', 'L'], ['Right', 'R']];
+  const qPelvisRest = restQuatFromMeta(meta, 'pelvis');
+  const qChestRest = restQuatFromMeta(meta, 'chest');
 
   for (const [side, tag] of sides) {
     const S = jm[`${side}Shoulder` as JointName];
@@ -131,9 +269,6 @@ export function solvePlayerPose(
       ? safeUnit(palmPerp)
       : (bendMag > 0.05 ? safeUnit(bendArm) : zChest.clone());
 
-    const hs = clamp(F.distanceTo(W) / meta[`hand_${tag}`].restLength, 0.88, 1.08);
-    out[`hand_${tag}`] = { position: W.clone(), quaternion: makeBasisQuat(uWh, zPalm), scale: new THREE.Vector3(hs, hs, hs) };
-
     let hintArm = reject(zPalm, uUa);
     if (hintArm.length() < 0.15) hintArm = reject(zChest, uUa);
     hintArm = safeUnit(hintArm, zChest);
@@ -147,18 +282,35 @@ export function solvePlayerPose(
     } else {
       zUa = safeUnit(bendArm);
     }
+
+    const qUaRest = restQuatFromMeta(meta, `upper_arm_${tag}`);
+    const qFaRest = restQuatFromMeta(meta, `forearm_${tag}`);
+    const qHandRest = restQuatFromMeta(meta, `hand_${tag}`);
+
+    // Parallel-transport chain: chest -> upper_arm -> forearm -> hand
+    const qUa = transportSwingTwist(qChest, qChestRest, qUaRest, uUa, zUa, 120, 1.0);
+    const zFaRaw = reject(zPalm, uFa);
+    const zFaHint = zFaRaw.length() > 0.10 ? safeUnit(zFaRaw) : null;
+    // Hinge elbow: keep |axialTwist| <= 20° (safely inside ±25° anatomical limit)
+    const qFa = transportSwingTwist(qUa, qUaRest, qFaRest, uFa, zFaHint, 20, 0.55);
+    // Pronation/supination wrist: keep |axialTwist| <= 68° (safely inside ±75° anatomical limit)
+    const qHand = transportSwingTwist(qFa, qFaRest, qHandRest, uWh, zPalm, 68, 1.0);
+
+    const hs = clamp(F.distanceTo(W) / meta[`hand_${tag}`].restLength, 0.88, 1.08);
     out[`upper_arm_${tag}`] = {
       position: S.clone(),
-      quaternion: makeBasisQuat(uUa, zUa),
-      scale: new THREE.Vector3(ts, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.72, 1.38), ts),
+      quaternion: qUa,
+      scale: new THREE.Vector3(ts, clamp(vUa.length() / meta[`upper_arm_${tag}`].restLength, 0.45, 1.75), ts),
     };
-
-    const zFaRaw = reject(zPalm, uFa);
-    const zFa = zFaRaw.length() > 0.10 ? safeUnit(zFaRaw) : zUa.clone();
     out[`forearm_${tag}`] = {
       position: E.clone(),
-      quaternion: makeBasisQuat(uFa, zFa),
-      scale: new THREE.Vector3(ts, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.72, 1.38), ts),
+      quaternion: qFa,
+      scale: new THREE.Vector3(ts, clamp(vFa.length() / meta[`forearm_${tag}`].restLength, 0.45, 1.75), ts),
+    };
+    out[`hand_${tag}`] = {
+      position: W.clone(),
+      quaternion: qHand,
+      scale: new THREE.Vector3(hs, hs, hs),
     };
   }
 
@@ -191,27 +343,39 @@ export function solvePlayerPose(
     }
 
     const fhsRaw = reject(zFoot, uSh);
-    const zSh = fhsRaw.length() > 0.15
+    const zShHint = fhsRaw.length() > 0.15
       ? safeUnit(zLeg.clone().multiplyScalar(0.65).addScaledVector(safeUnit(fhsRaw), 0.35), zLeg)
       : zLeg.clone();
 
-    out[`thigh_${tag}`] = {
-      position: Hip.clone(),
-      quaternion: makeBasisQuat(uTh, zLeg),
-      scale: new THREE.Vector3(ts, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.72, 1.35), ts),
-    };
-    out[`shin_${tag}`] = {
-      position: K.clone(),
-      quaternion: makeBasisQuat(uSh, zSh),
-      scale: new THREE.Vector3(ts, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.72, 1.35), ts),
-    };
+    const qThRest = restQuatFromMeta(meta, `thigh_${tag}`);
+    const qShRest = restQuatFromMeta(meta, `shin_${tag}`);
+    const qFootRest = restQuatFromMeta(meta, `foot_${tag}`);
+
+    // Parallel-transport chain: pelvis -> thigh -> shin -> foot
+    const qTh = transportSwingTwist(qPelvis, qPelvisRest, qThRest, uTh, zLeg, 108, 1.0);
+    // Hinge knee: keep |axialTwist| <= 20° (safely inside ±25° anatomical limit)
+    const qSh = transportSwingTwist(qTh, qThRest, qShRest, uSh, zShHint, 20, 0.55);
 
     const yFootRaw = reject(A.clone().sub(Heel), zFoot);
     const yFoot = yFootRaw.length() > 0.01 ? safeUnit(yFootRaw) : safeUnit(uSh.clone().negate());
+    const qFootWant = makeBasisQuat(yFoot, zFoot);
+    // Ankle twist clamp about shin rest +Y axis: |axialTwist| <= 30° (safely inside ±35°)
+    const qFoot = clampParentAxisTwist(qSh, qShRest, qFootRest, qFootWant, 30);
+
     const fs = clamp(Toe.distanceTo(Heel) / meta[`foot_${tag}`].restLength, 0.85, 1.12);
+    out[`thigh_${tag}`] = {
+      position: Hip.clone(),
+      quaternion: qTh,
+      scale: new THREE.Vector3(ts, clamp(vTh.length() / meta[`thigh_${tag}`].restLength, 0.45, 1.75), ts),
+    };
+    out[`shin_${tag}`] = {
+      position: K.clone(),
+      quaternion: qSh,
+      scale: new THREE.Vector3(ts, clamp(vSh.length() / meta[`shin_${tag}`].restLength, 0.45, 1.75), ts),
+    };
     out[`foot_${tag}`] = {
       position: A.clone(),
-      quaternion: makeBasisQuat(yFoot, zFoot),
+      quaternion: qFoot,
       scale: new THREE.Vector3(fs, fs, fs),
     };
   }

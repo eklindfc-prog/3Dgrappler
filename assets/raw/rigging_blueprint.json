@@ -1,0 +1,200 @@
+{
+  "schemaVersion": "1.0.0",
+  "phase": "0.5",
+  "status": "locked-for-phase-1",
+  "featureFlag": {
+    "name": "USE_GLB_ATHLETE",
+    "file": "src/grapple3d/config.ts",
+    "value": false
+  },
+  "inputs": {
+    "skeletonSpec": "assets/raw/skeleton_spec.json",
+    "targetSkeletonGlb": "assets/raw/current_skeleton.glb",
+    "sourceBundleZip": "assets/raw/human-base-meshes-bundle-v1.4.1.zip",
+    "sourceBlend": "assets/raw/human-base-meshes-bundle-v1.4.1/human-base-meshes-bundle-v1.4.1/human_base_meshes_bundle.blend",
+    "sourceObjectName": "GEO-body_male_realistic",
+    "sourceLicense": "CC0-1.0",
+    "multiresLevelToUse": 0,
+    "expectedSourceBaseTopology": {
+      "vertices": 10582,
+      "polygons": 10590,
+      "quads": 10570,
+      "trianglesOnly": 20,
+      "ngons": 0,
+      "triangulatedCount": 21160
+    }
+  },
+  "output": {
+    "path": "public/models/athlete.glb",
+    "maxFileBytes": 2000000,
+    "maxTriangles": 24000,
+    "coordinateSystem": {
+      "handedness": "right-handed",
+      "upAxis": "+Y",
+      "facingAxis": "+Z",
+      "leftAxis": "+X",
+      "units": "meters"
+    }
+  },
+  "transform": {
+    "blenderSource": {
+      "worldLocationOffsetM": [-2.2643, 0.0, 0.0],
+      "worldBboxCenterX_M": -2.2644,
+      "worldMinZ_M": -0.0055,
+      "worldHeightM": 1.69,
+      "facingAxisBlender": "-Y"
+    },
+    "steps": [
+      "1. Extract GEO-body_male_realistic at Multires level 0 (do NOT apply level 3).",
+      "2. Translate X by +2.2643 m (exact bounding-box center X -> 0.0 m; enforce strict X-symmetry).",
+      "3. Translate Z (Blender up) by +0.0055 m so feet rest cleanly at Z = 0.0 m (Y = 0.0 m in glTF).",
+      "4. Scale uniformly around origin (0, 0, 0) by 1.0781065 (1.8220 / 1.6900) so total height = 1.8220 m.",
+      "5. Rotate upper arms outward by ~3.29 deg around front-back axis at shoulder pivot (upper_arm_L/R) to match target skeleton upper arm angle (71.60 deg -> 68.31 deg below horizontal; 18.40 deg -> 21.69 deg from vertical down). Verify left/right symmetry afterward.",
+      "6. Apply all transforms (location, rotation, scale) and export via Blender glTF exporter with +Y up enabled (-Y Blender maps to +Z glTF)."
+    ],
+    "targetDimensionsGltf": {
+      "totalHeightM": 1.822,
+      "heightToleranceM": 0.01,
+      "feetY_M": 0.0,
+      "centerX_M": 0.0,
+      "centerXToleranceM": 0.005,
+      "facingAxisGltf": "+Z"
+    },
+    "shoulderAlignment": {
+      "sourceUpperArmBelowHorizontalDeg": 71.6,
+      "targetUpperArmBelowHorizontalDeg": 68.31,
+      "deltaDeg": 3.29,
+      "direction": "abduct outward (raise slightly toward horizontal)",
+      "targetForearmAngleBelowHorizontalDeg": 70.91,
+      "targetHandForwardOffsetZ_M": 0.055
+    }
+  },
+  "flatSkeletonWeightingStrategy": {
+    "overview": "grappler_clean.glb uses a flat 17-bone hierarchy directly under GrapplerRoot (all bones have parent=GrapplerRoot). Do NOT run Automatic Weights directly against the flat hierarchy without connected bone segments.",
+    "steps": [
+      "1. Build a temporary connected anatomical armature in Blender using logicalAnatomicalParent from assets/raw/skeleton_spec.json (converting glTF (x,y,z) -> Blender (x,-z,y)):",
+      "   - pelvis -> waist -> chest -> neck -> head",
+      "   - chest -> upper_arm_L -> forearm_L -> hand_L (mirrored _R)",
+      "   - pelvis -> thigh_L -> shin_L -> foot_L (mirrored _R)",
+      "2. Bind the centered/scaled/aligned GEO-body_male_realistic mesh to the temporary armature using Bone Heat / Automatic Weights (ARMATURE_AUTO).",
+      "3. Smooth weights across high-deformation zones: deltoid/axilla (upper_arm <-> chest), hip/glute/groin (thigh <-> pelvis), neck/collar (neck <-> chest <-> head), and elbow/knee hinges.",
+      "4. Hand/finger & foot/toe cleanup: assign all fingers/thumb 100% smoothly to hand_L/R (no stray thigh/hip bleed), and toes/arch/heel 100% to foot_L/R with clean ankle blend to shin_L/R.",
+      "5. Symmetrize vertex weights across X=0 (mirror _L -> _R with exact vertex pair matching) so NORMAL/MIRROR parity holds within 2e-3.",
+      "6. Limit total influences per vertex to max 4, clamp negatives to 0, drop weights < 1e-4, and renormalize every vertex sum to exactly 1.0.",
+      "7. Rebind / transfer the exact 17 vertex groups (names 1:1 with exportedJointOrder) onto the flat 17-bone GrapplerRoot armature imported from assets/raw/current_skeleton.glb, keeping exact bind-pose world positions, quaternions, and joint order.",
+      "8. Verify no bone node has nested children under GrapplerRoot, and export single skin skins[0] with exactly 17 joints."
+    ],
+    "exactJointOrder": [
+      "pelvis",
+      "waist",
+      "chest",
+      "neck",
+      "head",
+      "upper_arm_L",
+      "forearm_L",
+      "hand_L",
+      "upper_arm_R",
+      "forearm_R",
+      "hand_R",
+      "thigh_L",
+      "shin_L",
+      "foot_L",
+      "thigh_R",
+      "shin_R",
+      "foot_R"
+    ],
+    "constraints": {
+      "maxInfluencesPerVertex": 4,
+      "weightSumTarget": 1.0,
+      "weightSumTolerance": 0.0001,
+      "mirrorPositionToleranceM": 0.002,
+      "mirrorWeightTolerance": 0.002
+    }
+  },
+  "materialSlotCutlines": {
+    "coordinateSpace": "glTF bind-pose meters (vBindPos, +Y up, +Z forward, +X left, height=1.8220m, centerX=0.0m)",
+    "symmetryRule": "Assign faces symmetrically across X = 0 (mirror |x| bounds); prefer clean closed edge loops snapped to the nearest anatomical loop.",
+    "slots": [
+      {
+        "name": "mat_head",
+        "priority": 1,
+        "region": "Head above jaw/upper neck seam",
+        "cutline": "y >= 1.600 && |x| <= 0.085 (snap to clean jawline/nape loop; ears included)",
+        "referenceBounds": { "absX": [0.0, 0.0781], "y": [1.6002, 1.8209], "z": [-0.0918, 0.1233] },
+        "shaderAnchorNote": "sceneCore.ts sculpts nose/brow/orbitals/jaw/ears at y=1.610..1.740, |x|<=0.078, z=0.0..0.118"
+      },
+      {
+        "name": "mat_rashguard",
+        "priority": 2,
+        "region": "Torso and short sleeves (crew collar to waist hem & mid-bicep)",
+        "cutline": "collar y <= 1.540 (snap to collar loop around neck), waist hem y >= 1.026, short sleeve cuff where dot((|x|-0.168, y-1.460, z), (0.370, -0.929, 0.0)) <= 0.153 (approx |x| <= 0.271, y >= 1.320 on upper arm)",
+        "referenceBounds": { "absX": [0.0, 0.2709], "y": [1.026, 1.5698], "z": [-0.1101, 0.1237] },
+        "shaderAnchorNote": "sceneCore.ts draws collar at y>=1.530, chest stripe y=1.344..1.404, raglan seam abs(x)+0.667*(y-1.385)-0.168, hem y=1.032..1.074, sleeve cuff sArm=0.153"
+      },
+      {
+        "name": "mat_shorts",
+        "priority": 3,
+        "region": "Fight shorts (waistband to mid-thigh)",
+        "cutline": "0.660 <= y < 1.026 (snap to waist seam y=1.026 and clean horizontal thigh hem loop y~0.660..0.672)",
+        "referenceBounds": { "absX": [0.0, 0.2044], "y": [0.6597, 1.026], "z": [-0.119, 0.1046] },
+        "shaderAnchorNote": "sceneCore.ts draws waistband y=0.988..1.022, inner gusset |x|<0.078 & y<0.895, side panel |x|>0.162 & y=0.672..0.955, leg hem y=0.668..0.692"
+      },
+      {
+        "name": "mat_arm_lower",
+        "priority": 4,
+        "region": "Exposed upper arm below short sleeve down to wrist (switches to long-sleeve fabric when uKitMode==1.0)",
+        "cutline": "arm faces below sleeve cuff (sArm > 0.153) down to wrist loop y >= 0.969 (|x| ~ 0.186..0.356)",
+        "referenceBounds": { "absX": [0.1865, 0.356], "y": [0.969, 1.3247], "z": [-0.0451, 0.0708] },
+        "shaderAnchorNote": "sceneCore.ts draws long-kit wrist cuff at y=0.996..1.044; skin anatomy y=0.968..1.34"
+      },
+      {
+        "name": "mat_leg_lower",
+        "priority": 5,
+        "region": "Exposed lower thigh, knee, shin, calf down to ankle (switches to spats fabric when uKitMode==1.0)",
+        "cutline": "leg faces 0.106 <= y < 0.660 (snap to shorts hem loop and ankle loop)",
+        "referenceBounds": { "absX": [0.0548, 0.1828], "y": [0.1061, 0.6649], "z": [-0.0562, 0.0779] },
+        "shaderAnchorNote": "sceneCore.ts draws long-kit knee seam y=0.445..0.555, outer stripe |x|>0.154, ankle cuff y=0.114..0.135"
+      },
+      {
+        "name": "mat_palm",
+        "priority": 6,
+        "region": "Palmar side of hands & inner fingers",
+        "cutline": "hand faces y < 0.948, |x| >= 0.309 with inward/forward palm-facing normals (below wrist seam)",
+        "referenceBounds": { "absX": [0.3091, 0.354], "y": [0.8021, 0.9484], "z": [0.0316, 0.1339] },
+        "shaderAnchorNote": "sceneCore.ts draws palmar/finger creases at y=0.805..0.930, z=0.055..0.115"
+      },
+      {
+        "name": "mat_sole",
+        "priority": 7,
+        "region": "Plantar surface of feet contacting tatami mat",
+        "cutline": "foot faces y <= 0.016 with downward-facing normal (n.y < -0.55)",
+        "referenceBounds": { "absX": [0.0917, 0.1681], "y": [0.0, 0.0161], "z": [-0.062, 0.132] },
+        "shaderAnchorNote": "sceneCore.ts draws plantar arch relief at z=-0.045..0.118"
+      },
+      {
+        "name": "mat_skin",
+        "priority": 8,
+        "region": "Remainder exposed skin: neck (collar to head seam), dorsal hands/wrists, ankles & dorsal feet",
+        "cutline": "all remaining faces not assigned to priorities 1..7 (neck y~1.540..1.600, dorsal hands y<0.969, ankles/feet y<0.106)",
+        "referenceBounds": { "absX": [0.0, 0.368], "y": [-0.0011, 1.6985], "z": [-0.065, 0.17] },
+        "shaderAnchorNote": "sceneCore.ts draws neck SCM y=1.535..1.638, knuckles/tendons |x|>0.26 & y=0.78..1.00, malleolus/instep y<0.125"
+      }
+    ]
+  },
+  "uvAndVertexColorPrep": {
+    "uvRepack": {
+      "sourceLayout": "UDIM multi-tile (U: [0.039, 8.949], V: [0.030, 3.967])",
+      "targetLayout": "Single-tile [0.0, 1.0] x [0.0, 1.0] TEXCOORD_0 with non-overlapping islands",
+      "method": "Use Blender UVPackmaster / pack_islands (margin=0.004, rotate=True) on UVMap; verify min/max U and V strictly inside [0, 1] before export."
+    },
+    "color0Init": {
+      "attribute": "COLOR_0",
+      "requirement": "Required by all 8 MeshPhysicalMaterials (vertexColors: true in sceneCore.ts).",
+      "defaultValue": [1.0, 1.0, 1.0, 1.0],
+      "note": "Create a Float ByteColor/Color attribute initialized to neutral linear white (1, 1, 1, 1) on every vertex/corner so material albedo colors are unmodified; optional subtle cavity AO bake may be layered in Phase 2."
+    },
+    "normalHandling": {
+      "note": "Export smooth unit normals; runtime smoothAthleteGeometryNormals() in src/grapple3d/normalSmoother.ts welds seam normals without modifying topology/UVs/weights."
+    }
+  }
+}

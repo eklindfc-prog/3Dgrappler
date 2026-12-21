@@ -3,7 +3,7 @@ import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { GL_LINK_PATH } from './brandMark';
-import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES } from './config';
+import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES, USE_GLB_ATHLETE } from './config';
 import { DecodedFrame, PlayerJoints } from './decoder';
 import { MAT_PANEL_CONFIG } from './matShaderMath';
 import { smoothAthleteGeometryNormals } from './normalSmoother';
@@ -33,6 +33,7 @@ export interface SharedTexturePack {
   ripstopRough: THREE.Texture;
   skinNormal: THREE.Texture;
   skinRough: THREE.Texture;
+  athleteNormal?: THREE.Texture;
   matVinylBump: THREE.Texture;
   matVinylRough: THREE.Texture;
   tatamiDark: THREE.Texture;
@@ -47,6 +48,7 @@ export interface LoadedGrapplerAsset {
   templateRoot: THREE.Group;
   meta: SegmentMetaFile;
   textures: SharedTexturePack;
+  isGlbAthlete?: boolean;
 }
 
 const AXES_BONES = new Set(['head', 'pelvis', 'hand_L', 'hand_R', 'foot_L', 'foot_R']);
@@ -207,10 +209,11 @@ async function createVectorMatWordmarkTexture(
 async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTexturePack> {
   const loader = new THREE.TextureLoader();
   const tDir = `${base}/textures`;
-  const [tatamiDarkRes, tatamiLightRes, matLogoRes] = await Promise.all([
+  const [tatamiDarkRes, tatamiLightRes, matLogoRes, athleteNormalRes] = await Promise.all([
     loadTextureSafe(loader, `${tDir}/tatami_dark.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [31, 37, 47] }),
     loadTextureSafe(loader, `${tDir}/tatami_light.webp`, { srgb: true, repeat: 9, maxAniso, fallbackRgb: [207, 214, 224] }),
     createVectorMatWordmarkTexture(maxAniso),
+    loadTextureSafe(loader, `${tDir}/athlete_normal.png`, { srgb: false, repeat: 1, maxAniso, fallbackRgb: [128, 128, 255] }),
   ]);
   const matEmblem = createVectorMatEmblemTexture(maxAniso);
 
@@ -225,6 +228,9 @@ async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTex
   const tatamiLight = tatamiLightRes.tex;
   const matLogo = matLogoRes.tex;
   const matLogoAspect = matLogoRes.aspect;
+  const athleteNormal = athleteNormalRes.tex;
+  athleteNormal.wrapS = THREE.ClampToEdgeWrapping;
+  athleteNormal.wrapT = THREE.ClampToEdgeWrapping;
 
   const all: THREE.Texture[] = [
     lycraMaps.bumpMap,
@@ -233,6 +239,7 @@ async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTex
     ripstopMaps.roughnessMap,
     skinNormal,
     skinRough,
+    athleteNormal,
     matVinylMaps.bumpMap,
     matVinylMaps.roughnessMap,
     tatamiDark,
@@ -247,6 +254,7 @@ async function loadSharedTextures(base: string, maxAniso = 8): Promise<SharedTex
     ripstopRough: ripstopMaps.roughnessMap,
     skinNormal,
     skinRough,
+    athleteNormal,
     matVinylBump: matVinylMaps.bumpMap,
     matVinylRough: matVinylMaps.roughnessMap,
     tatamiDark,
@@ -275,29 +283,43 @@ function createStudioRoomEnvironment(renderer: THREE.WebGLRenderer): { tex: THRE
   };
 }
 
-export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrapplerAsset> {
+function resolveAthleteGlbUrl(base: string, useGlbAthlete: boolean): string {
+  if (!useGlbAthlete) return `${base}/grappler_clean.glb`;
+  if (base === 'assets') return 'models/athlete.glb';
+  if (base.endsWith('/assets')) return `${base.slice(0, -'/assets'.length)}/models/athlete.glb`;
+  return `${base}/../models/athlete.glb`;
+}
+
+export function loadGrapplerAsset(
+  assetBaseUrl = './assets',
+  useGlbAthlete = USE_GLB_ATHLETE
+): Promise<LoadedGrapplerAsset> {
   const base = assetBaseUrl.replace(/\/+$/, '');
-  const existing = assetCache.get(base);
+  const cacheKey = `${base}:${useGlbAthlete ? 'glb' : 'proc'}`;
+  const existing = assetCache.get(cacheKey);
   if (existing) return existing;
+
+  const glbUrl = resolveAthleteGlbUrl(base, useGlbAthlete);
 
   const promise = (async () => {
     const [metaRes, gltf, textures] = await Promise.all([
       fetch(`${base}/segment_meta.json`),
-      new GLTFLoader().loadAsync(`${base}/grappler_clean.glb`),
+      new GLTFLoader().loadAsync(glbUrl),
       loadSharedTextures(base, 8),
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
     // Compute position-welded smooth vertex normals across UV & material seams (topology/UVs/weights untouched)
     smoothAthleteGeometryNormals(gltf.scene);
-    return { templateRoot: gltf.scene, meta, textures };
+    gltf.scene.userData.isGlbAthlete = useGlbAthlete;
+    return { templateRoot: gltf.scene, meta, textures, isGlbAthlete: useGlbAthlete };
   })().catch((err) => {
     // Evict failed promise so retries can recover cleanly
-    assetCache.delete(base);
+    assetCache.delete(cacheKey);
     throw err;
   });
 
-  assetCache.set(base, promise);
+  assetCache.set(cacheKey, promise);
   return promise;
 }
 
@@ -722,6 +744,14 @@ export function setupStudioLighting(
           keyLight.shadow.map = null;
         }
       }
+      // Keep Auto (HIGH) & MOBILE shadow settings untouched; tune ULTRA bias to prevent thigh striping
+      if (nextQ === 'ultra') {
+        keyLight.shadow.bias = -0.00032;
+        keyLight.shadow.normalBias = 0.032;
+      } else {
+        keyLight.shadow.bias = -0.00018;
+        keyLight.shadow.normalBias = 0.018;
+      }
     },
     updateFrameContact(frame: DecodedFrame | null, center?: THREE.Vector3) {
       if (center) {
@@ -792,7 +822,11 @@ interface UniformBag {
   uSelfA: { value: THREE.Vector3[] };
   uSelfB: { value: THREE.Vector3[] };
   uSelfR: { value: number[] };
+  uBoneDqR: { value: THREE.Vector4[] };
+  uBoneDqD: { value: THREE.Vector4[] };
 }
+
+const DQS_BONE_COUNT = 17;
 
 function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
   if (mode === 'long') return 1.0;
@@ -803,9 +837,23 @@ function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
 function injectSkinnedAthleteShader(
   mat: THREE.MeshPhysicalMaterial | THREE.MeshStandardMaterial,
   slot: MaterialSlotName,
-  sharedUniforms: UniformBag
+  sharedUniforms: UniformBag,
+  isGlbAthlete = false,
+  athleteNormalTex: THREE.Texture | null = null,
+  neckSkinNormalTex: THREE.Texture | null = null,
+  neckSkinRoughTex: THREE.Texture | null = null
 ): void {
-  const cacheKey = slot === 'mat_head' ? 'gl-v104-skinned-mat_head-mannequin' : `gl-v103-skinned-${slot}`;
+  const hasBakedNormal = isGlbAthlete && athleteNormalTex !== null;
+  const hasNeckSkinTex = slot === 'mat_rashguard' && neckSkinNormalTex !== null && neckSkinRoughTex !== null;
+  const needsAthleteUv = hasBakedNormal || hasNeckSkinTex;
+  const cacheKey =
+    slot === 'mat_head'
+      ? isGlbAthlete
+        ? 'gl-v109-dqsr-glb-skinned-mat_head-sculpted'
+        : 'gl-v109-dqsr-skinned-mat_head-mannequin'
+      : isGlbAthlete
+        ? `gl-v109-dqsr-glb-skinned-${slot}`
+        : `gl-v109-dqsr-skinned-${slot}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uKitMode = sharedUniforms.uKitMode;
@@ -824,6 +872,79 @@ function injectSkinnedAthleteShader(
     shader.uniforms.uSelfA = sharedUniforms.uSelfA;
     shader.uniforms.uSelfB = sharedUniforms.uSelfB;
     shader.uniforms.uSelfR = sharedUniforms.uSelfR;
+    shader.uniforms.uBoneDqR = sharedUniforms.uBoneDqR;
+    shader.uniforms.uBoneDqD = sharedUniforms.uBoneDqD;
+    if (hasBakedNormal) {
+      shader.uniforms.uAthleteNormal = { value: athleteNormalTex };
+    }
+    if (hasNeckSkinTex) {
+      shader.uniforms.uNeckSkinNormal = { value: neckSkinNormalTex };
+      shader.uniforms.uNeckSkinRough = { value: neckSkinRoughTex };
+    }
+
+    const dqsParsVertex = `#include <skinning_pars_vertex>
+#ifdef USE_SKINNING
+uniform vec4 uBoneDqR[${DQS_BONE_COUNT}];
+uniform vec4 uBoneDqD[${DQS_BONE_COUNT}];
+
+vec3 glQuatRotateVec(vec4 q, vec3 v) {
+  return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
+}
+
+vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
+  vec3 r = glQuatRotateVec(qr, v);
+  vec3 t = 2.0 * (qd.xyz * qr.w - qr.xyz * qd.w + cross(qr.xyz, qd.xyz));
+  return r + t;
+}
+#endif`;
+
+    const dqsSkinNormalVertex = `#ifdef USE_SKINNING
+  vec4 dqsQr0 = uBoneDqR[int(skinIndex.x)];
+  vec4 dqsQr1 = uBoneDqR[int(skinIndex.y)];
+  vec4 dqsQr2 = uBoneDqR[int(skinIndex.z)];
+  vec4 dqsQr3 = uBoneDqR[int(skinIndex.w)];
+
+  vec4 dqsQd0 = uBoneDqD[int(skinIndex.x)];
+  vec4 dqsQd1 = uBoneDqD[int(skinIndex.y)];
+  vec4 dqsQd2 = uBoneDqD[int(skinIndex.z)];
+  vec4 dqsQd3 = uBoneDqD[int(skinIndex.w)];
+
+  // Antipodal shortest-hemisphere alignment relative to dominant-weight bone
+  vec4 dqsQrRef = dqsQr0;
+  float dqsMaxW = skinWeight.x;
+  if (skinWeight.y > dqsMaxW) { dqsMaxW = skinWeight.y; dqsQrRef = dqsQr1; }
+  if (skinWeight.z > dqsMaxW) { dqsMaxW = skinWeight.z; dqsQrRef = dqsQr2; }
+  if (skinWeight.w > dqsMaxW) { dqsQrRef = dqsQr3; }
+  if (dot(dqsQrRef, dqsQr0) < 0.0) { dqsQr0 = -dqsQr0; dqsQd0 = -dqsQd0; }
+  if (dot(dqsQrRef, dqsQr1) < 0.0) { dqsQr1 = -dqsQr1; dqsQd1 = -dqsQd1; }
+  if (dot(dqsQrRef, dqsQr2) < 0.0) { dqsQr2 = -dqsQr2; dqsQd2 = -dqsQd2; }
+  if (dot(dqsQrRef, dqsQr3) < 0.0) { dqsQr3 = -dqsQr3; dqsQd3 = -dqsQd3; }
+
+  vec4 dqsBlendQr = dqsQr0 * skinWeight.x + dqsQr1 * skinWeight.y + dqsQr2 * skinWeight.z + dqsQr3 * skinWeight.w;
+  vec4 dqsBlendQd = dqsQd0 * skinWeight.x + dqsQd1 * skinWeight.y + dqsQd2 * skinWeight.z + dqsQd3 * skinWeight.w;
+  float dqsNorm = length(dqsBlendQr);
+  float dqsInvNorm = dqsNorm > 1e-6 ? 1.0 / dqsNorm : 1.0;
+  dqsBlendQr *= dqsInvNorm;
+  dqsBlendQd *= dqsInvNorm;
+
+  objectNormal = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectNormal);
+  #ifdef USE_TANGENT
+    objectTangent = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectTangent);
+  #endif
+#endif`;
+
+    const dqsSkinVertex = `#ifdef USE_SKINNING
+  vec4 skinVertex = bindMatrix * vec4(transformed, 1.0);
+  // Pure rigid Dual Quaternion Skinning (zero pivot drift, zero candy-wrapper pinching)
+  vec3 dqsRigidPos = glDualQuatTransform(dqsBlendQr, dqsBlendQd, skinVertex.xyz);
+  // Exact bone-length / limb-thickness residual (0.0 at rest pose & rigid bends!)
+  vec3 dqsScaleDelta =
+    ((boneMatX * skinVertex).xyz - glDualQuatTransform(dqsQr0, dqsQd0, skinVertex.xyz)) * skinWeight.x +
+    ((boneMatY * skinVertex).xyz - glDualQuatTransform(dqsQr1, dqsQd1, skinVertex.xyz)) * skinWeight.y +
+    ((boneMatZ * skinVertex).xyz - glDualQuatTransform(dqsQr2, dqsQd2, skinVertex.xyz)) * skinWeight.z +
+    ((boneMatW * skinVertex).xyz - glDualQuatTransform(dqsQr3, dqsQd3, skinVertex.xyz)) * skinWeight.w;
+  transformed = (bindMatrixInverse * vec4(dqsRigidPos + dqsScaleDelta, 1.0)).xyz;
+#endif`;
 
     shader.vertexShader = shader.vertexShader
       .replace(
@@ -833,8 +954,12 @@ function injectSkinnedAthleteShader(
         varying vec3 vBindPos;
         varying vec3 vBindNorm;
         varying vec3 vWorldPosAO;
-        varying vec3 vWorldNormAO;`
+        varying vec3 vWorldNormAO;
+        ${needsAthleteUv ? 'varying vec2 vAthleteUv;' : ''}`
       )
+      .replace('#include <skinning_pars_vertex>', dqsParsVertex)
+      .replace('#include <skinnormal_vertex>', dqsSkinNormalVertex)
+      .replace('#include <skinning_vertex>', dqsSkinVertex)
       .replace(
         '#include <defaultnormal_vertex>',
         `#include <defaultnormal_vertex>
@@ -844,7 +969,8 @@ function injectSkinnedAthleteShader(
         '#include <begin_vertex>',
         `#include <begin_vertex>
         vBindPos = position;
-        vBindNorm = normalize(normal);`
+        vBindNorm = normalize(normal);
+        ${needsAthleteUv ? 'vAthleteUv = uv;' : ''}`
       )
       .replace(
         '#include <project_vertex>',
@@ -857,6 +983,9 @@ function injectSkinnedAthleteShader(
       varying vec3 vBindNorm;
       varying vec3 vWorldPosAO;
       varying vec3 vWorldNormAO;
+      ${needsAthleteUv ? 'varying vec2 vAthleteUv;' : ''}
+      ${hasBakedNormal ? 'uniform sampler2D uAthleteNormal;' : ''}
+      ${hasNeckSkinTex ? 'uniform sampler2D uNeckSkinNormal;\n      uniform sampler2D uNeckSkinRough;' : ''}
       uniform float uKitMode;
       uniform float uContactAo;
       uniform float uLimbScale;
@@ -913,7 +1042,13 @@ function injectSkinnedAthleteShader(
     let roughnessChunk = '#include <roughnessmap_fragment>';
 
     if (slot === 'mat_head') {
-      colorChunk = `#include <color_fragment>
+      if (isGlbAthlete) {
+        // Real sculpted anatomical CC0 head geometry: skip painted mannequin face shadows/highlights
+        // so natural 3D nose, brow, eye sockets, ears, and jawline shade cleanly under studio lighting.
+        roughnessChunk = `#include <roughnessmap_fragment>
+          roughnessFactor = clamp(roughnessFactor, 0.50, 0.62);`;
+      } else {
+        colorChunk = `#include <color_fragment>
         // Sculpted athletic mannequin head planes (zero painted eyes/brows/hair; unified warm skin across head, neck & body)
         vec3 bnHead = normalize(vBindNorm);
         float hx = abs(vBindPos.x);
@@ -1016,6 +1151,7 @@ function injectSkinnedAthleteShader(
                               + smoothstep(1.656, 1.610, rhy) * smoothstep(0.16, -0.58, normalize(vBindNorm).y) * smoothstep(-0.028, 0.036, rhz);
         // Unified skin roughness envelope (0.50–0.62) matching neck & body seamlessly
         roughnessFactor = clamp(roughnessFactor - clamp(headPlaneSpec, 0.0, 1.0) * 0.042 + clamp(headCavityRough, 0.0, 1.0) * 0.042, 0.50, 0.62);`;
+      }
     } else if (slot === 'mat_arm_lower') {
       colorChunk = `#include <color_fragment>
         if (uKitMode > 0.5 && uKitMode < 1.5) {
@@ -1148,12 +1284,30 @@ function injectSkinnedAthleteShader(
         vec3 skinBase = diffuseColor.rgb;
         skinBase *= (1.0 + scmRidge * 0.032 - sternalNotch * 0.095 - upperNeckJawShadow * 0.12 - wristCrease * 0.105 - fingerJointCreases * 0.10 + handTendons * 0.028 + malleolus * 0.035 + instepTendons * 0.025);
         float warmAmt = clamp(knuckles * 0.30 + fingerWarmth * 0.16 + malleolus * 0.16 + toeWarm * 0.18 + isNeck * 0.05, 0.0, 0.34);
-        diffuseColor.rgb = mix(skinBase, skinBase * vec3(1.05, 0.87, 0.81), warmAmt);`;
+        diffuseColor.rgb = mix(skinBase, skinBase * vec3(1.05, 0.87, 0.81), warmAmt);
+        // Analytical fwidth()-sharp crew-neck collar band on mat_skin so the ENTIRE visible
+        // neck is 100% pure mat_skin and the mat_skin<->mat_rashguard seam sits hidden inside
+        // the dark matte ribbed collar band (collarDist in [-0.028, 0.0]).
+        float skCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float skCollarD = vBindPos.y - skCollarY;
+        float skCollarAA = max(0.0009, fwidth(skCollarD) * 1.15);
+        float skNeckMask = 1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x));
+        float skInCollar = (1.0 - smoothstep(-skCollarAA, skCollarAA, skCollarD)) * smoothstep(-0.028 - skCollarAA, -0.025 + skCollarAA, skCollarD) * skNeckMask;
+        float skCollarRib = 0.94 + 0.06 * cos(atan(vBindPos.z, vBindPos.x) * 36.0);
+        float skBevel = exp(-0.5 * pow((skCollarD + 0.0015) / 0.0022, 2.0)) * skInCollar;
+        float skColSeam = (1.0 - smoothstep(0.0008, 0.0018 + skCollarAA, abs(skCollarD + 0.026))) * skInCollar;
+        vec3 skCollarCol = uPanelDark * skCollarRib * (1.0 - skBevel * 0.32 - skColSeam * 0.24);
+        diffuseColor.rgb = mix(diffuseColor.rgb, skCollarCol, skInCollar);`;
       roughnessChunk = `#include <roughnessmap_fragment>
         float rkMalleolus = exp(-0.5 * pow((vBindPos.y - 0.066) / 0.018, 2.0)) * smoothstep(0.015, 0.032, abs(abs(vBindPos.x) - 0.130));
         float rkKnuckle = exp(-0.5 * pow((vBindPos.y - 0.885) / 0.015, 2.0)) * smoothstep(0.26, 0.31, abs(vBindPos.x));
         float rkCrease = exp(-0.5 * pow((vBindPos.y - 0.955) / 0.008, 2.0)) * smoothstep(0.26, 0.30, abs(vBindPos.x));
-        roughnessFactor = clamp(roughnessFactor - clamp(rkMalleolus + rkKnuckle, 0.0, 1.0) * 0.045 + rkCrease * 0.045, 0.50, 0.62);`;
+        roughnessFactor = clamp(roughnessFactor - clamp(rkMalleolus + rkKnuckle, 0.0, 1.0) * 0.045 + rkCrease * 0.045, 0.50, 0.62);
+        float skRCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float skRCollarD = vBindPos.y - skRCollarY;
+        float skRCollarAA = max(0.0009, fwidth(skRCollarD) * 1.15);
+        float skRInCollar = (1.0 - smoothstep(-skRCollarAA, skRCollarAA, skRCollarD)) * smoothstep(-0.028 - skRCollarAA, -0.025 + skRCollarAA, skRCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        roughnessFactor = mix(roughnessFactor, 0.88, skRInCollar);`;
     } else if (slot === 'mat_palm') {
       colorChunk = `#include <color_fragment>
         // Natural palmar & inter-phalangeal finger crease shading + subtle warm ochre knuckle/pad flush
@@ -1173,14 +1327,24 @@ function injectSkinnedAthleteShader(
         diffuseColor.rgb = mix(diffuseColor.rgb, diffuseColor.rgb * vec3(1.04, 0.93, 0.89), clamp(heelBall * 0.16, 0.0, 0.20));`;
     } else if (slot === 'mat_rashguard') {
       colorChunk = `#include <color_fragment>
+        // Exact resolution-independent analytical crew-neck curve (mat_rashguard extends onto base
+        // of neck in athlete.glb so the visible neckline has ZERO jagged polygon teeth).
+        float collarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float collarDist = vBindPos.y - collarY;
+        float collarEdgeAA = max(0.0009, fwidth(collarDist) * 1.15);
+        float neckRegionMask = 1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x));
+        float skinAboveCollar = smoothstep(-collarEdgeAA, collarEdgeAA, collarDist) * neckRegionMask;
+
         if (uKitMode < 1.5) {
-          float isCollar = smoothstep(1.530, 1.538, vBindPos.y);
+          float isCollar = smoothstep(-0.028 - collarEdgeAA, -0.025 + collarEdgeAA, collarDist) * (1.0 - skinAboveCollar) * neckRegionMask;
+          float collarContactBevel = exp(-0.5 * pow((collarDist + 0.0015) / 0.0022, 2.0)) * (1.0 - skinAboveCollar) * neckRegionMask;
           float raglanLine = abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168;
-          float raglanMask = smoothstep(-0.006, 0.008, raglanLine);
-          float flatlock = exp(-0.5 * pow(raglanLine / 0.0025, 2.0)) * (1.0 - isCollar);
+          float raglanAA = max(0.0008, fwidth(raglanLine) * 1.10);
+          float raglanMask = smoothstep(-raglanAA - 0.002, raglanAA + 0.002, raglanLine);
+          float flatlock = (1.0 - smoothstep(0.0016, 0.0028 + raglanAA, abs(raglanLine))) * (1.0 - isCollar) * (1.0 - skinAboveCollar);
           // Dashed flatlock thread cadence for authentic athletic coverstitching
-          float stitchDash = 0.68 + 0.32 * smoothstep(-0.2, 0.4, sin(vBindPos.y * 520.0 + abs(vBindPos.x) * 240.0));
-          float seamGroove = exp(-0.5 * pow((abs(raglanLine) - 0.0055) / 0.0022, 2.0)) * (1.0 - isCollar);
+          float stitchDash = 0.72 + 0.28 * smoothstep(-0.2, 0.4, sin(vBindPos.y * 520.0 + abs(vBindPos.x) * 240.0));
+          float seamGroove = (1.0 - smoothstep(0.0008, 0.0022 + raglanAA, abs(abs(raglanLine) - 0.0046))) * (1.0 - isCollar) * (1.0 - skinAboveCollar);
 
           // Subtle vertical tonal sculpting gradient (richer near waist, brighter across chest & delts)
           float torsoGrad = smoothstep(1.03, 1.44, vBindPos.y);
@@ -1246,20 +1410,42 @@ function injectSkinnedAthleteShader(
           diffuseColor.rgb *= (1.0 - seamGroove * 0.18);
           diffuseColor.rgb = mix(diffuseColor.rgb, uStripeColor, flatlock * stitchDash * 0.44);
 
-          // Ribbed crew-neck collar band + double-needle collar & waist hem stitch seams
-          float collarRib = 0.90 + 0.10 * sin(atan(vBindPos.z, vBindPos.x + 1e-4) * 44.0);
+          // Smooth ribbed crew-neck collar band + subtle contact bevel + waist hem stitch seams
+          float collarRib = 0.94 + 0.06 * cos(atan(vBindPos.z, vBindPos.x) * 36.0);
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * collarRib, isCollar);
-          float collarSeam = exp(-0.5 * pow((vBindPos.y - 1.531) / 0.0020, 2.0));
-          float collarSeam2 = exp(-0.5 * pow((vBindPos.y - 1.525) / 0.0014, 2.0));
+          diffuseColor.rgb *= (1.0 - collarContactBevel * 0.32);
+          float collarSeam = (1.0 - smoothstep(0.0008, 0.0018 + collarEdgeAA, abs(collarDist + 0.026))) * neckRegionMask * (1.0 - skinAboveCollar);
           float waistHemSeam = exp(-0.5 * pow((vBindPos.y - 1.036) / 0.0024, 2.0));
           float waistHemSeam2 = exp(-0.5 * pow((vBindPos.y - 1.043) / 0.0016, 2.0));
-          diffuseColor.rgb *= (1.0 - collarSeam * 0.26 - collarSeam2 * 0.14 - waistHemSeam * 0.20 - waistHemSeam2 * 0.10);
+          diffuseColor.rgb *= (1.0 - collarSeam * 0.24 - waistHemSeam * 0.20 - waistHemSeam2 * 0.10);
+          // Seamlessly blend bare neck skin above the razor-sharp analytical crew-neck curve
+          // matching mat_skin neck anatomy (SCM, sternal notch, sub-jaw shadow, warmth) 1:1.
+          float _rgIsNeck = smoothstep(1.535, 1.565, vBindPos.y);
+          float _rgScmD = abs(abs(vBindPos.x) - max(0.0, vBindPos.y - 1.545) * 0.30);
+          float _rgScmR = exp(-0.5 * pow(_rgScmD / 0.007, 2.0)) * smoothstep(0.01, 0.045, vBindPos.z) * _rgIsNeck;
+          float _rgNotch = exp(-0.5 * pow(abs(vBindPos.x) / 0.016, 2.0)) * exp(-0.5 * pow((vBindPos.y - 1.568) / 0.018, 2.0)) * smoothstep(0.025, 0.052, vBindPos.z) * _rgIsNeck;
+          float _rgJawSh = smoothstep(1.592, 1.638, vBindPos.y) * smoothstep(-0.025, 0.035, vBindPos.z) * _rgIsNeck;
+          vec3 _rgSkinCol = uSkinColor * (1.0 + _rgScmR * 0.032 - _rgNotch * 0.095 - _rgJawSh * 0.12);
+          _rgSkinCol = mix(_rgSkinCol, _rgSkinCol * vec3(1.05, 0.87, 0.81), clamp(_rgIsNeck * 0.05, 0.0, 0.34));
+          diffuseColor.rgb = mix(diffuseColor.rgb, _rgSkinCol, skinAboveCollar);
         } else {
-          float isCollarClean = smoothstep(1.530, 1.538, vBindPos.y);
-          float collarRibClean = 0.92 + 0.08 * sin(atan(vBindPos.z, vBindPos.x + 1e-4) * 44.0);
+          float isCollarClean = smoothstep(-0.028 - collarEdgeAA, -0.025 + collarEdgeAA, collarDist) * (1.0 - skinAboveCollar) * neckRegionMask;
+          float collarRibClean = 0.94 + 0.06 * cos(atan(vBindPos.z, vBindPos.x) * 36.0);
           diffuseColor.rgb = mix(diffuseColor.rgb, uPanelDark * collarRibClean, isCollarClean);
+          float _rgIsNeckC = smoothstep(1.535, 1.565, vBindPos.y);
+          float _rgScmDC = abs(abs(vBindPos.x) - max(0.0, vBindPos.y - 1.545) * 0.30);
+          float _rgScmRC = exp(-0.5 * pow(_rgScmDC / 0.007, 2.0)) * smoothstep(0.01, 0.045, vBindPos.z) * _rgIsNeckC;
+          float _rgNotchC = exp(-0.5 * pow(abs(vBindPos.x) / 0.016, 2.0)) * exp(-0.5 * pow((vBindPos.y - 1.568) / 0.018, 2.0)) * smoothstep(0.025, 0.052, vBindPos.z) * _rgIsNeckC;
+          float _rgJawShC = smoothstep(1.592, 1.638, vBindPos.y) * smoothstep(-0.025, 0.035, vBindPos.z) * _rgIsNeckC;
+          vec3 _rgSkinColC = uSkinColor * (1.0 + _rgScmRC * 0.032 - _rgNotchC * 0.095 - _rgJawShC * 0.12);
+          _rgSkinColC = mix(_rgSkinColC, _rgSkinColC * vec3(1.05, 0.87, 0.81), clamp(_rgIsNeckC * 0.05, 0.0, 0.34));
+          diffuseColor.rgb = mix(diffuseColor.rgb, _rgSkinColC, skinAboveCollar);
         }`;
       roughnessChunk = `#include <roughnessmap_fragment>
+        float rgCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float rgCollarDist = vBindPos.y - rgCollarY;
+        float rgCollarAA = max(0.0009, fwidth(rgCollarDist) * 1.15);
+        float rgSkinAbove = smoothstep(-rgCollarAA, rgCollarAA, rgCollarDist) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
         float rgRaglan = smoothstep(-0.006, 0.008, abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168);
         float rgSidePanel = smoothstep(0.110, 0.148, abs(vBindPos.x)) * smoothstep(1.40, 1.34, vBindPos.y) * (1.0 - rgRaglan);
         float rgMainBand = smoothstep(1.358, 1.362, vBindPos.y) * smoothstep(1.394, 1.390, vBindPos.y) * (1.0 - rgRaglan);
@@ -1267,9 +1453,14 @@ function injectSkinnedAthleteShader(
         float rgArmS = dot(vec3(abs(vBindPos.x) - 0.168, vBindPos.y - 1.460, vBindPos.z), vec3(0.370, -0.929, 0.0));
         float rgArmBand = rgRaglan * smoothstep(0.185, 0.195, abs(vBindPos.x)) * smoothstep(0.128, 0.132, rgArmS) * smoothstep(0.148, 0.144, rgArmS);
         float rgPrintMask = clamp(rgMainBand + rgAccentBand + rgArmBand, 0.0, 1.0);
-        // Matte synthetic rashguard fabric (0.82–0.92) clearly contrasts with skin; stripes stay matte-satin
+        // Matte synthetic rashguard fabric (0.82–0.92) clearly contrasts with skin;
+        // above the analytical collar, match mat_skin roughness 1:1 (zero lycraRough contribution).
         float baseR = clamp(mix(roughnessFactor, roughnessFactor + 0.05, rgSidePanel), 0.82, 0.92);
-        roughnessFactor = mix(baseR, 0.78, rgPrintMask * (uKitMode < 1.5 ? 0.75 : 0.0));`;
+        roughnessFactor = mix(baseR, 0.78, rgPrintMask * (uKitMode < 1.5 ? 0.75 : 0.0));
+        if (rgSkinAbove > 0.001) {
+          float neckSkinR = clamp(${hasNeckSkinTex ? '0.58 * texture2D(uNeckSkinRough, vAthleteUv * 4.0).g' : '0.58'}, 0.50, 0.62);
+          roughnessFactor = mix(roughnessFactor, neckSkinR, rgSkinAbove);
+        }`;
     } else if (slot === 'mat_shorts') {
       colorChunk = `#include <color_fragment>
         if (uKitMode < 1.5) {
@@ -1356,7 +1547,7 @@ function injectSkinnedAthleteShader(
         vec3 rimDirW = normalize(vec3(-2.6, 2.15, -3.2));
         float skinNDL = dot(nWrap, keyDirW);
         float wrapMask = smoothstep(-0.55, 0.35, skinNDL) * (1.0 - smoothstep(0.22, 0.88, skinNDL));
-        float skinWeight = ${(slot === 'mat_arm_lower' || slot === 'mat_leg_lower') ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : '1.0'};
+        float skinWeight = ${slot === 'mat_arm_lower' || slot === 'mat_leg_lower' ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : slot === 'mat_skin' ? '(1.0 - (1.0 - smoothstep(-max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0)))) * smoothstep(-0.028 - max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), -0.025 + max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x))))' : '1.0'};
         vec3 sssTint = vec3(0.92, 0.35, 0.19);
         reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * wrapMask * 0.15 * skinWeight;
         // Controlled grazing rim edge separation (suppressed on key-lit faces to prevent blown-out thighs/forearms/cheeks)
@@ -1367,6 +1558,31 @@ function injectSkinnedAthleteShader(
         vec3 skinRimCol = mix(diffuseColor.rgb * vec3(0.98, 0.68, 0.52), vec3(0.68, 0.82, 0.98), 0.34);
         reflectedLight.indirectDiffuse += skinRimCol * rimPower * rimDirMask * 0.13 * rimScale * skinWeight;
         reflectedLight.indirectDiffuse += (diffuseColor.rgb * 0.45 + vec3(0.22, 0.30, 0.42)) * rimPower * rimDirMask * 0.16 * rimScale * (1.0 - skinWeight);
+      `
+      : slot === 'mat_rashguard'
+        ? `
+        // Match neck skin wrap-SSS & warm rim 1:1 above the analytical crew-neck curve
+        float _rgCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float _rgCollarD = vBindPos.y - _rgCollarY;
+        float _rgCollarAA = max(0.0009, fwidth(_rgCollarD) * 1.15);
+        float _rgSkinM = smoothstep(-_rgCollarAA, _rgCollarAA, _rgCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        vec3 nFab = normalize(vWorldNormAO);
+        vec3 vFab = normalize(cameraPosition - vWorldPosAO);
+        vec3 keyDirF = normalize(vec3(2.5, 3.8, 3.1));
+        vec3 rimDirF = normalize(vec3(-2.6, 2.15, -3.2));
+        float _ndlF = dot(nFab, keyDirF);
+        float fabRim = pow(1.0 - max(0.0, dot(nFab, vFab)), 2.6);
+        float fabKeyGuard = 1.0 - smoothstep(0.25, 0.78, max(0.0, _ndlF)) * 0.65;
+        float fabRimDir = (smoothstep(-0.20, 0.65, dot(nFab, rimDirF)) * 0.75 + 0.25) * fabKeyGuard;
+        float fabRimScale = clamp(uRimIntensity / 1.35, 0.0, 1.5);
+        vec3 _fabRimTerm = (diffuseColor.rgb * 0.48 + vec3(0.24, 0.34, 0.48)) * fabRim * fabRimDir * 0.18 * fabRimScale;
+        float _wrapM = smoothstep(-0.55, 0.35, _ndlF) * (1.0 - smoothstep(0.22, 0.88, _ndlF));
+        vec3 _skinRimTerm = mix(diffuseColor.rgb * vec3(0.98, 0.68, 0.52), vec3(0.68, 0.82, 0.98), 0.34) * pow(1.0 - max(0.0, dot(nFab, vFab)), 3.0) * fabRimDir * 0.13 * fabRimScale;
+        // Exact wrap-SSS & rim match above the analytical crew-neck curve
+        // (IBL ratio 0.24/0.32 = 0.75 is applied cleanly to iblIrradiance & radiance in lights_fragment_maps,
+        // leaving HemisphereLight untouched!)
+        reflectedLight.directDiffuse += diffuseColor.rgb * vec3(0.92, 0.35, 0.19) * _wrapM * 0.15 * _rgSkinM;
+        reflectedLight.indirectDiffuse += mix(_fabRimTerm, _skinRimTerm, _rgSkinM);
       `
       : `
         // Crisp cool back-rim edge separation on matte athletic apparel & dark shorts (guarded against key overlap)
@@ -1391,10 +1607,135 @@ function injectSkinnedAthleteShader(
         reflectedLight.directSpecular *= mix(1.0, capAo, 0.82);
       }`;
 
+    // Blend Multires Level 3 -> Level 0 baked tangent-space normal map on GLB athlete skin-like slots
+    // using the exact Schüler cotangent frame (eliminates skewed tangents / neck UV banding).
+    const applyBakedNormalChunk = hasBakedNormal && isSkinLike
+      ? `#include <normal_fragment_maps>
+      {
+        vec3 bakedTS = texture2D(uAthleteNormal, vAthleteUv).xyz * 2.0 - 1.0;
+        vec3 dp1 = dFdx(-vViewPosition);
+        vec3 dp2 = dFdy(-vViewPosition);
+        vec2 duv1 = dFdx(vAthleteUv);
+        vec2 duv2 = dFdy(vAthleteUv);
+        vec3 nBase = normalize(normal);
+        vec3 dp2perp = cross(dp2, nBase);
+        vec3 dp1perp = cross(nBase, dp1);
+        vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+        vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+        float invmax = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-8));
+        // Subtle calibrated strength: crisp deltoids/clavicles/face without quantization banding on neck
+        float bakeStrength = ${(slot === 'mat_arm_lower' || slot === 'mat_leg_lower') ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 0.34)' : slot === 'mat_head' ? '0.24' : '0.22'};
+        vec3 perturb = (T * (bakedTS.x * invmax) + B * (bakedTS.y * invmax)) * bakeStrength;
+        float plen = length(perturb);
+        if (plen > 0.25) perturb *= 0.25 / plen;
+        normal = normalize(nBase + perturb);
+      }`
+      : slot === 'mat_rashguard' && hasBakedNormal && hasNeckSkinTex
+        ? `#include <normal_fragment_maps>
+      {
+        // Above the analytical crew-neck curve, zero out lycraBump completely and apply
+        // exact mat_skin micro-normal + baked L3 normal (1:1 match -> invisible neck seam).
+        float _nCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+        float _nCollarD = vBindPos.y - _nCollarY;
+        float _nCollarAA = max(0.0009, fwidth(_nCollarD) * 1.15);
+        float _nSkinM = smoothstep(-_nCollarAA, _nCollarAA, _nCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        if (_nSkinM > 0.001) {
+          vec3 nGeom = normalize(nonPerturbedNormal);
+          vec3 dp1 = dFdx(-vViewPosition);
+          vec3 dp2 = dFdy(-vViewPosition);
+          vec2 duv1 = dFdx(vAthleteUv);
+          vec2 duv2 = dFdy(vAthleteUv);
+          vec3 dp2perp = cross(dp2, nGeom);
+          vec3 dp1perp = cross(nGeom, dp1);
+          vec3 T = dp2perp * duv1.x + dp1perp * duv2.x;
+          vec3 B = dp2perp * duv1.y + dp1perp * duv2.y;
+          float invmax = inversesqrt(max(max(dot(T, T), dot(B, B)), 1e-8));
+          vec3 microTS = texture2D(uNeckSkinNormal, vAthleteUv * 4.0).xyz * 2.0 - 1.0;
+          vec3 bakedTS = texture2D(uAthleteNormal, vAthleteUv).xyz * 2.0 - 1.0;
+          vec3 pMicro = (T * (microTS.x * invmax) + B * (microTS.y * invmax)) * 0.24;
+          vec3 pBaked = (T * (bakedTS.x * invmax) + B * (bakedTS.y * invmax)) * 0.22;
+          float plen = length(pBaked);
+          if (plen > 0.25) pBaked *= 0.25 / plen;
+          vec3 nSkinExact = normalize(nGeom + pMicro + pBaked);
+          normal = normalize(mix(normal, nSkinExact, _nSkinM));
+        }
+      }`
+        : '#include <normal_fragment_maps>';
+
+    const sheenNeckChunk =
+      slot === 'mat_rashguard'
+        ? `#include <lights_physical_fragment>
+        {
+          float _shCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+          float _shCollarD = vBindPos.y - _shCollarY;
+          float _shCollarAA = max(0.0009, fwidth(_shCollarD) * 1.15);
+          float _shSkinM = smoothstep(-_shCollarAA, _shCollarAA, _shCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          #ifdef USE_SHEEN
+            material.sheenColor = mix(material.sheenColor, vec3(0.1285, 0.0370, 0.0168), _shSkinM);
+            material.sheenRoughness = mix(material.sheenRoughness, 0.72, _shSkinM);
+          #endif
+          #ifdef USE_CLEARCOAT
+            material.clearcoat = 0.07 * _shSkinM;
+          #endif
+        }`
+        : slot === 'mat_skin'
+          ? `#include <lights_physical_fragment>
+        {
+          float _skCCY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+          float _skCCD = vBindPos.y - _skCCY;
+          float _skCCAA = max(0.0009, fwidth(_skCCD) * 1.15);
+          float _skInCol = (1.0 - smoothstep(-_skCCAA, _skCCAA, _skCCD)) * smoothstep(-0.028 - _skCCAA, -0.025 + _skCCAA, _skCCD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          #ifdef USE_CLEARCOAT
+            material.clearcoat *= (1.0 - _skInCol);
+          #endif
+          #ifdef USE_SHEEN
+            material.sheenColor = mix(material.sheenColor, vec3(0.08, 0.13, 0.22), _skInCol);
+            material.sheenRoughness = mix(material.sheenRoughness, 0.70, _skInCol);
+          #endif
+        }`
+          : '#include <lights_physical_fragment>';
+
+    const iblNeckChunk =
+      slot === 'mat_rashguard'
+        ? `#include <lights_fragment_maps>
+        {
+          float _iblCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+          float _iblCollarD = vBindPos.y - _iblCollarY;
+          float _iblCollarAA = max(0.0009, fwidth(_iblCollarD) * 1.15);
+          float _iblSkinM = smoothstep(-_iblCollarAA, _iblCollarAA, _iblCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          #if defined( RE_IndirectDiffuse )
+            iblIrradiance *= mix(1.0, 0.75, _iblSkinM);
+          #endif
+          #if defined( RE_IndirectSpecular )
+            radiance *= mix(1.0, 0.75, _iblSkinM);
+            #ifdef USE_CLEARCOAT
+              clearcoatRadiance *= mix(1.0, 0.75, _iblSkinM);
+            #endif
+          #endif
+        }`
+        : slot === 'mat_skin'
+          ? `#include <lights_fragment_maps>
+        {
+          float _skIblY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
+          float _skIblD = vBindPos.y - _skIblY;
+          float _skIblAA = max(0.0009, fwidth(_skIblD) * 1.15);
+          float _skInColIbl = (1.0 - smoothstep(-_skIblAA, _skIblAA, _skIblD)) * smoothstep(-0.028 - _skIblAA, -0.025 + _skIblAA, _skIblD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          #if defined( RE_IndirectDiffuse )
+            iblIrradiance *= mix(1.0, 1.3333, _skInColIbl);
+          #endif
+          #if defined( RE_IndirectSpecular )
+            radiance *= mix(1.0, 1.3333, _skInColIbl);
+          #endif
+        }`
+          : '#include <lights_fragment_maps>';
+
     shader.fragmentShader = shader.fragmentShader
       .replace('#include <common>', commonFrag)
       .replace('#include <color_fragment>', colorChunk)
       .replace('#include <roughnessmap_fragment>', roughnessChunk)
+      .replace('#include <normal_fragment_maps>', applyBakedNormalChunk)
+      .replace('#include <lights_physical_fragment>', sheenNeckChunk)
+      .replace('#include <lights_fragment_maps>', iblNeckChunk)
       .replace('#include <aomap_fragment>', aoChunk);
   };
 }
@@ -1424,6 +1765,9 @@ export function createFighterRig(
   const selfB = [new THREE.Vector3(0, -10, 0), new THREE.Vector3(0, -10, 0)];
   const selfR = [0, 0];
 
+  const boneDqR = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 1));
+  const boneDqD = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 0));
+
   const sharedUniforms: UniformBag = {
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
     uContactAo: { value: cfg.contactAo ? 1.0 : 0.0 },
@@ -1441,6 +1785,8 @@ export function createFighterRig(
     uSelfA: { value: selfA },
     uSelfB: { value: selfB },
     uSelfR: { value: selfR },
+    uBoneDqR: { value: boneDqR },
+    uBoneDqD: { value: boneDqD },
   };
 
   const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial; slot: MaterialSlotName }> = [];
@@ -1476,7 +1822,8 @@ export function createFighterRig(
         roughnessMap: tex.lycraRough,
         roughness: Math.min(0.92, Math.max(0.82, cfg.roughness)),
         metalness: 0.0,
-        clearcoat: 0.0,
+        clearcoat: 0.07,
+        clearcoatRoughness: 0.50,
         sheen: 0.45,
         sheenRoughness: 0.70,
         sheenColor: new THREE.Color(pal.accent).lerp(new THREE.Color('#dbe8ff'), 0.35),
@@ -1553,7 +1900,17 @@ export function createFighterRig(
       });
     }
 
-    injectSkinnedAthleteShader(mat, slot, sharedUniforms);
+    // Closed body meshes: FrontSide only prevents double-sided depth/shadow striping in ULTRA GTAO
+    mat.side = THREE.FrontSide;
+    injectSkinnedAthleteShader(
+      mat,
+      slot,
+      sharedUniforms,
+      Boolean(asset.isGlbAthlete),
+      tex.athleteNormal ?? null,
+      tex.skinNormal,
+      tex.skinRough
+    );
     matCache.set(slot, mat);
     createdMaterials.push({ mat, slot });
     return mat;
@@ -1562,9 +1919,13 @@ export function createFighterRig(
   const group = SkeletonUtils.clone(asset.templateRoot) as THREE.Group;
   const bonesByName: Record<string, THREE.Object3D> = {};
   const axesHelpers: THREE.AxesHelper[] = [];
+  let skeletonBones: THREE.Bone[] = [];
 
   group.traverse((obj) => {
     if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Mesh) {
+      if (obj instanceof THREE.SkinnedMesh && skeletonBones.length === 0 && obj.skeleton?.bones?.length) {
+        skeletonBones = obj.skeleton.bones;
+      }
       obj.castShadow = true;
       obj.receiveShadow = true;
       obj.frustumCulled = false;
@@ -1586,7 +1947,42 @@ export function createFighterRig(
     }
   });
 
-  const nailDetails = attachHandFootDetails(bonesByName, pal);
+  // Precompute rest-pose inverse quaternions & positions in exact JOINTS_0 order for zero-drift rigid DQS
+  const restQuatsInv = skeletonBones.map((b) => {
+    const seg = asset.meta.segments[b.name];
+    if (!seg) return new THREE.Quaternion();
+    const [x, y, z, w] = seg.restQuaternionXYZW;
+    return new THREE.Quaternion(x, y, z, w).normalize().invert();
+  });
+  const restPositions = skeletonBones.map((b) => {
+    const seg = asset.meta.segments[b.name];
+    return seg ? new THREE.Vector3(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]) : new THREE.Vector3();
+  });
+  const _dqQ = new THREE.Quaternion();
+  const _dqT = new THREE.Vector3();
+  const syncRigidDualQuats = () => {
+    const n = Math.min(DQS_BONE_COUNT, skeletonBones.length);
+    for (let i = 0; i < n; i++) {
+      const b = skeletonBones[i];
+      _dqQ.copy(b.quaternion).multiply(restQuatsInv[i]).normalize();
+      _dqT.copy(restPositions[i]).applyQuaternion(_dqQ);
+      const tx = b.position.x - _dqT.x;
+      const ty = b.position.y - _dqT.y;
+      const tz = b.position.z - _dqT.z;
+      boneDqR[i].set(_dqQ.x, _dqQ.y, _dqQ.z, _dqQ.w);
+      boneDqD[i].set(
+        0.5 * (tx * _dqQ.w + ty * _dqQ.z - tz * _dqQ.y),
+        0.5 * (ty * _dqQ.w + tz * _dqQ.x - tx * _dqQ.z),
+        0.5 * (tz * _dqQ.w + tx * _dqQ.y - ty * _dqQ.x),
+        0.5 * (-tx * _dqQ.x - ty * _dqQ.y - tz * _dqQ.z)
+      );
+    }
+  };
+
+  // Skip procedural nail plates on anatomical CC0 GLB hands/feet (they have sculpted digits/toes)
+  const nailDetails = asset.isGlbAthlete
+    ? { updatePalette() {}, dispose() {} }
+    : attachHandFootDetails(bonesByName, pal);
 
   return {
     group,
@@ -1598,6 +1994,7 @@ export function createFighterRig(
         bone.quaternion.copy(tf.quaternion);
         bone.scale.copy(tf.scale);
       }
+      syncRigidDualQuats();
     },
     applyRestPose() {
       for (const [name, info] of Object.entries(asset.meta.segments)) {
@@ -1612,6 +2009,7 @@ export function createFighterRig(
         );
         bone.scale.set(1, 1, 1);
       }
+      syncRigidDualQuats();
     },
     updateAoCapsules(selfPl: PlayerJoints | null, oppPl: PlayerJoints | null, s = 0.92) {
       if (!oppPl) {

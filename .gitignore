@@ -4,3 +4,16 @@ dist/
 *.local
 .DS_Store
 *.log
+__pycache__/
+*.pyc
+
+# Raw heavy 3D source assets (keep docs & JSON specs tracked)
+assets/raw/**/*.zip
+assets/raw/**/*.blend
+assets/raw/**/*.blend1
+assets/raw/**/*.glb
+assets/raw/human-base-meshes-bundle-v1.4.1/
+!assets/raw/SOURCE.md
+!assets/raw/ENV.md
+!assets/raw/skeleton_spec.json
+!assets/raw/rigging_blueprint.json

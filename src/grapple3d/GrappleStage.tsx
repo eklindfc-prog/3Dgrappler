@@ -235,13 +235,22 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         comp.addPass(new RenderPass(scene, camera));
         const gtao = new GTAOPass(scene, camera, w, h);
         gtao.output = GTAOPass.OUTPUT.Default;
-        gtao.blendIntensity = 0.42;
+        gtao.blendIntensity = 0.28;
         gtao.updateGtaoMaterial({
-          radius: 0.18,
-          distanceExponent: 1.5,
-          thickness: 0.28,
+          radius: 0.14,
+          distanceExponent: 2.0,
+          thickness: 0.42,
           scale: 1.0,
-          samples: 12,
+          samples: 16,
+        });
+        gtao.updatePdMaterial({
+          lumaPhi: 10.0,
+          depthPhi: 2.0,
+          normalPhi: 3.0,
+          radius: 4.0,
+          radiusExponent: 1.0,
+          rings: 2,
+          samples: 16,
         });
         comp.addPass(gtao);
         comp.addPass(new OutputPass());
@@ -327,13 +336,22 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         comp.addPass(new RenderPass(scene, camera));
         const gtao = new GTAOPass(scene, camera, initW, initH);
         gtao.output = GTAOPass.OUTPUT.Default;
-        gtao.blendIntensity = 0.42;
+        gtao.blendIntensity = 0.28;
         gtao.updateGtaoMaterial({
-          radius: 0.18,
-          distanceExponent: 1.5,
-          thickness: 0.28,
+          radius: 0.14,
+          distanceExponent: 2.0,
+          thickness: 0.42,
           scale: 1.0,
-          samples: 12,
+          samples: 16,
+        });
+        gtao.updatePdMaterial({
+          lumaPhi: 10.0,
+          depthPhi: 2.0,
+          normalPhi: 3.0,
+          radius: 4.0,
+          radiusExponent: 1.0,
+          rings: 2,
+          samples: 16,
         });
         comp.addPass(gtao);
         comp.addPass(new OutputPass());
@@ -400,7 +418,7 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         if (rigsRef.current && assetRef) {
           let liveFrame = interpolateFramesCatmullRom(df, internalFrameRef.current);
           if (st.config.antiClip && df.length > 1) {
-            liveFrame = resolveFrameCollisions(liveFrame, st.config.limbThicknessScale, 2);
+            liveFrame = resolveFrameCollisions(liveFrame, st.config.limbThicknessScale, 4);
           }
           if (st.mirror) liveFrame = mirrorFrame(liveFrame);
           rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale));
