@@ -268,7 +268,14 @@ function preserveGrips(frame: DecodedFrame, source: DecodedFrame, strength: numb
   }
 }
 
-function fitContact(frame: DecodedFrame, meta: Meta, scale: number, passes = 32, source?: DecodedFrame) {
+function fitContact(
+  frame: DecodedFrame,
+  meta: Meta,
+  scale: number,
+  passes = 32,
+  source?: DecodedFrame,
+  supportMode: 'none' | 'mat' | 'motion' = 'none',
+) {
   const delta = new Vector3();
   // Select the deepest constraint per joint so dense contact doesn't
   // multiply the impulse by the number of overlapping samples.
@@ -278,6 +285,12 @@ function fitContact(frame: DecodedFrame, meta: Meta, scale: number, passes = 32,
   const offsets = frame.map(
     () => Object.fromEntries(JOINT_NAMES.map((k) => [k, new Vector3()])) as PlayerJoints,
   );
+  // Repeated projection can roll a grounded athlete onto their head. Keep
+  // the trunk near its recorded orientation while allowing both athletes
+  // to share the translation needed to make space for the thicker meshes.
+  const support = supportMode === 'motion' ? 1 : supportMode === 'mat' && source
+    ? Math.max(...source.map((p) => 1 - MathUtils.smoothstep(Math.max(p.Core.y, p.Head.y), 0.18, 0.24)))
+    : 0;
   for (let pass = 0; pass < passes; pass++) {
     if (source && pass < passes - 6) preserveGrips(frame, source, Math.min(1, (passes - pass - 6) / 6));
     const poses = frame.map((p) => solvePlayerPose(p, meta, scale, { limitAnkleForContact: true }));
@@ -330,10 +343,33 @@ function fitContact(frame: DecodedFrame, meta: Meta, scale: number, passes = 32,
       const shift = center.sub(p.LeftShoulder.clone().lerp(p.RightShoulder, 0.5));
       p.LeftShoulder.add(shift);
       p.RightShoulder.add(shift);
+      if (source && support) {
+        const ref = source[i];
+        const drift = p.Core.clone().sub(ref.Core).clampLength(0, 0.12);
+        for (const k of JOINT_NAMES) {
+          const trunk =
+            k === 'Core' || k === 'Neck' || k === 'Head' || k.endsWith('Hip') || k.endsWith('Shoulder');
+          p[k].lerp(delta.copy(ref[k]).add(drift), support * (trunk ? 0.24 : 0.042));
+        }
+      }
       constrainLengths(p, poses[i], meta);
     });
   }
   return frame;
+}
+
+// A spline through safe poses can still cut inside a curved path. Refit
+// the joint chain before asking the skin to absorb a deep collision.
+export function refitContact(frame: DecodedFrame, meta: Meta, scale: number, penetration: number) {
+  const result = frame.map((player) =>
+    Object.fromEntries(JOINT_NAMES.map((key) => [key, player[key].clone()])),
+  ) as DecodedFrame;
+  const passes = Math.round(16 + 48 * MathUtils.smoothstep(penetration, 0.025, 0.045));
+  fitContact(result, meta, scale, passes, frame);
+  const weight = MathUtils.smoothstep(penetration, 0.012, 0.045);
+  for (const j of [0, 1] as const)
+    for (const key of JOINT_NAMES) result[j][key].lerp(frame[j][key], 1 - weight);
+  return result;
 }
 
 // Cache a uniform track independent of playback speed, seeking or render rate.
@@ -341,11 +377,40 @@ function fitContact(frame: DecodedFrame, meta: Meta, scale: number, passes = 32,
 const steps = 8;
 const tracks = new WeakMap<
   DecodedFrame[],
-  { meta: Meta; scale: number; samples: Map<number, DecodedFrame>; refined: Map<number, DecodedFrame> }
+  { anchored: boolean; meta: Meta; scale: number; samples: Map<number, DecodedFrame>; refined: Map<number, DecodedFrame> }
 >();
+// A change of contact side can flip a torso even when neither endpoint
+// intersects. Compare displacement with the source, not a speed limit on
+// the technique itself. Choose one continuous solution for the whole clip.
+function prepareTrack(frames: DecodedFrame[], meta: Meta, scale: number) {
+  const existing = tracks.get(frames);
+  if (existing && existing.meta === meta && existing.scale === scale) return;
+  const entry = { anchored: false, meta, scale, samples: new Map(), refined: new Map() };
+  tracks.set(frames, entry);
+  if (frames.length < 2) return;
+  let previous: Vector3[] | undefined;
+  for (let n = 0; n <= 2 * (frames.length - 1); n++) {
+    const raw = interpolateFramesCatmullRom(frames, n / 2);
+    const solved = solveContact(frames, n / 2, meta, scale);
+    const errors = solved.flatMap((p, i) => [
+      p.Core.clone().sub(raw[i].Core),
+      p.Head.clone().sub(raw[i].Head),
+    ]);
+    // An extra 40 cm in half a source interval is an entire torso length.
+    if (previous && errors.some((v, i) => v.distanceTo(previous![i]) > 0.4)) {
+      entry.anchored = true;
+      entry.samples.clear();
+      entry.refined.clear();
+      break;
+    }
+    previous = errors;
+  }
+}
+
 // Interpolate adjacent solved samples instead of choosing a new repulsion
 // direction every render. This keeps seeking and playback on the same path.
 export function sampleContact(frames: DecodedFrame[], time: number, meta: Meta, scale: number) {
+  prepareTrack(frames, meta, scale);
   const rate = steps * 2;
   const x = MathUtils.clamp(time, 0, frames.length - 1) * rate;
   const i = Math.floor(x);
@@ -419,11 +484,7 @@ function correctArc(frame: DecodedFrame, end: DecodedFrame, t: number, meta: Met
   }
 }
 function solveContact(frames: DecodedFrame[], time: number, meta: Meta, scale: number) {
-  let entry = tracks.get(frames);
-  if (!entry || entry.meta !== meta || entry.scale !== scale) {
-    entry = { meta, scale, samples: new Map(), refined: new Map() };
-    tracks.set(frames, entry);
-  }
+  const entry = tracks.get(frames)!;
   const track = entry.samples;
   const end = (frames.length - 1) * steps;
   function solveSample(index: number) {
@@ -440,7 +501,7 @@ function solveContact(frames: DecodedFrame[], time: number, meta: Meta, scale: n
           for (const k of JOINT_NAMES) {
             frame[j][k].lerp(prev[j][k], 0.58);
           }
-      fitContact(frame, meta, scale, 36, raw);
+      fitContact(frame, meta, scale, 36, raw, entry.anchored ? 'motion' : 'mat');
       track.set(i, frame);
     }
     return frame;

@@ -1,3 +1,4 @@
+import { contactTree, separateSurfaces } from './surfaceContact';
 import { Group, Matrix4, SkinnedMesh, Vector3 } from 'three';
 import { boneMatrixToRigidDualQuat, skinVertexDqs } from './dqsSkinning';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
@@ -17,6 +18,8 @@ type Vertex = {
 // Weld UV and material splits before filtering. Keep isolated details such
 // as fingers, face and toe tips out of the joint smoothing stencil.
 function topology(root: Group) {
+  const faces: [number, number, number][] = [];
+  const ids = new Map<Vertex, number>();
   const unique = new Map<string, Vertex>();
   const parts: Vertex[][] = [];
   let skeleton: SkinnedMesh['skeleton'] | undefined;
@@ -49,6 +52,7 @@ function topology(root: Group) {
           current: new Vector3(),
           next: new Vector3(),
         };
+        ids.set(v, ids.size);
         unique.set(key, v);
       }
       part.push(v);
@@ -61,6 +65,12 @@ function topology(root: Group) {
         a.adjacent.add(b);
         b.adjacent.add(a);
       }
+    for (let i = 0; i < index.count; i += 3)
+      faces.push([
+        ids.get(part[index.getX(i)])!,
+        ids.get(part[index.getX(i + 1)])!,
+        ids.get(part[index.getX(i + 2)])!,
+      ]);
     parts.push(part);
   });
   const vertices = [...unique.values()];
@@ -69,7 +79,13 @@ function topology(root: Group) {
     ({ bind: { x, y, z } }) =>
       (y > 0.73 && y < 0.94 && Math.abs(x) < 0.1) || (y > 1.35 && y < 1.6 && Math.abs(x) > 0.075),
   );
-  return { skeleton: skeleton!, parts, vertices, filtered, folds };
+  const intersect = contactTree(
+    vertices.map((v) => v.bind),
+    faces,
+  );
+  const surfaces = [vertices.map(() => new Vector3()), vertices.map((v) => v.current)];
+  const original = surfaces.map((points) => points.map(() => new Vector3()));
+  return { skeleton: skeleton!, parts, vertices, filtered, folds, intersect, surfaces, ids, original };
 }
 const cache = new WeakMap<Group, ReturnType<typeof topology>>();
 const offsets = new WeakMap<SolvedPlayerPose, Float32Array[]>();
@@ -79,7 +95,12 @@ export function surfaceOffsets(pose: SolvedPlayerPose) {
 
 // Positions and displacement vectors use the same model coordinates as the
 // DQS vertex shader. A common mat translation leaves displacements unchanged.
-export function supportHeight(root: Group, meta: SegmentMetaFile, poses: SolvedPlayerPose[]) {
+export function supportHeight(
+  root: Group,
+  meta: SegmentMetaFile,
+  poses: SolvedPlayerPose[],
+  passes = 28,
+) {
   let model = cache.get(root);
   if (!model) {
     model = topology(root);
@@ -88,8 +109,9 @@ export function supportHeight(root: Group, meta: SegmentMetaFile, poses: SolvedP
   const { skeleton, parts, vertices, filtered } = model;
   const pivots = skeleton.bones.map((b) => new Vector3(...meta.segments[b.name].restPosition));
   let min = Infinity;
+  let contact = { before: 0, after: 0, shift: 0 };
   const zero = new Vector3();
-  for (const pose of poses) {
+  for (const [side, pose] of poses.entries()) {
     const matrices = skeleton.bones.map((b, i) => {
       const t = pose[b.name];
       return new Matrix4().compose(t.position, t.quaternion, t.scale).multiply(skeleton.boneInverses[i]);
@@ -110,7 +132,8 @@ export function supportHeight(root: Group, meta: SegmentMetaFile, poses: SolvedP
       }
       for (const v of region) v.current.copy(v.next);
     }
-    for (const v of vertices) min = Math.min(min, v.current.y);
+    if (side === 0 && poses.length === 2) vertices.forEach((v, i) => model.surfaces[0][i].copy(v.current));
+    else if (poses.length !== 2) for (const v of vertices) min = Math.min(min, v.current.y);
     offsets.set(
       pose,
       parts.map((part) => {
@@ -121,5 +144,30 @@ export function supportHeight(root: Group, meta: SegmentMetaFile, poses: SolvedP
       }),
     );
   }
-  return min;
+  if (poses.length === 2) {
+    const {
+      surfaces: [a, b],
+      intersect,
+      ids,
+    } = model;
+    contact = separateSurfaces(intersect, a, b, model.original, passes);
+    if (contact.before) {
+      // Apply identical displacements to duplicate vertices across material seams.
+      poses.forEach((pose, side) => {
+        const data = offsets.get(pose)!;
+        parts.forEach((part, j) =>
+          part.forEach((v, i) => {
+            const index = ids.get(v)!;
+            const d = zero.subVectors(model.surfaces[side][index], model.original[side][index]);
+            data[j][3 * i] += d.x;
+            data[j][3 * i + 1] += d.y;
+            data[j][3 * i + 2] += d.z;
+          }),
+        );
+      });
+    }
+    // Floor support must be measured after pressure on the other athlete.
+    for (const points of [a, b]) for (const v of points) min = Math.min(min, v.y);
+  }
+  return { min, ...contact };
 }

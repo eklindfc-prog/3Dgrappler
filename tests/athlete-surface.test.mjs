@@ -138,3 +138,36 @@ for (const c of cases)
       }
     assert.deepEqual(errors, []);
   });
+
+// Optional independent regression check against a local GrappleMap JSON export.
+// GRAPPLE_IDS narrows a run to specific source clips without copying the dataset.
+if (process.env.GRAPPLE_DATASET) {
+  const dataset = JSON.parse(readFileSync(process.env.GRAPPLE_DATASET, 'utf8'));
+  const selected = new Set(process.env.GRAPPLE_IDS?.split(',') ?? []);
+  const clips = dataset.cases.filter(c => !selected.size || selected.has(c.id));
+  assert.ok(clips.length && (!selected.size || clips.length === selected.size), 'Missing requested clips');
+  for (const clip of clips) {
+    test(clip.id + ' keeps both athletes above the mat and clear of each other', () => {
+      const frames = clip.frames.map(f => decode(f));
+      assert.ok(frames.length);
+      for (let n = 0; n <= (frames.length - 1) * steps; n++) {
+        for (const mirror of [false, true]) {
+          const time = n / steps;
+          const { frame, poses } = sampleAthletes(frames, time, asset, 0.92, true, mirror);
+          if (clip.id === 'gm_24216') {
+            // The bottom athlete lies supine throughout this leg release.
+            // A collision-free inversion would still be a playback failure.
+            const spine = frame[0].Head.clone().sub(frame[0].Core);
+            assert.ok(spine.z > 0.35 && Math.abs(spine.y) < 0.25, JSON.stringify({ time, mirror, spine }));
+          }
+          const [a, b] = poses.map(body);
+          const floor = Math.min(a.floor, b.floor);
+          const pair = crossings(a, b);
+          const label = JSON.stringify({ time, mirror, floor, pair });
+          assert.ok(Math.abs(floor - 0.001) < 1e-5, label);
+          assert.deepEqual(pair, {}, label);
+        }
+      }
+    });
+  }
+}

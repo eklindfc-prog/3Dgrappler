@@ -1739,6 +1739,27 @@ export interface FighterRigInstance {
   dispose: () => void;
 }
 
+// The GLB assigns a strip of each calf to the skin primitive. Route those
+// faces through the same kit material as the rest of the leg. Only reorder
+// indices on the rig clone so the welded positions and offsets stay aligned.
+function splitCalfMaterial(geometry: THREE.BufferGeometry) {
+  const index = geometry.index;
+  if (!index) return false;
+  const position = geometry.getAttribute('position');
+  const skin: number[] = [], calf: number[] = [];
+  for (let i = 0; i < index.count; i += 3) {
+    const a = index.getX(i), b = index.getX(i + 1), c = index.getX(i + 2);
+    const y = (position.getY(a) + position.getY(b) + position.getY(c)) / 3;
+    (y > 0.11 && y < 0.65 ? calf : skin).push(a, b, c);
+  }
+  if (!calf.length) return false;
+  geometry.setIndex(skin.concat(calf));
+  geometry.clearGroups();
+  geometry.addGroup(0, skin.length, 0);
+  geometry.addGroup(skin.length, calf.length, 1);
+  return true;
+}
+
 export function createFighterRig(
   asset: LoadedGrapplerAsset,
   playerIndex: 0 | 1,
@@ -1936,6 +1957,11 @@ export function createFighterRig(
       const origMat = obj.material as THREE.Material | THREE.Material[];
       if (Array.isArray(origMat)) {
         obj.material = origMat.map((m) => getMaterial((m.name as MaterialSlotName) || 'mat_skin'));
+      } else if (
+        asset.isGlbAthlete && obj instanceof THREE.SkinnedMesh &&
+        origMat.name === 'mat_skin' && splitCalfMaterial(obj.geometry)
+      ) {
+        obj.material = [getMaterial('mat_skin'), getMaterial('mat_leg_lower')];
       } else {
         obj.material = getMaterial((origMat?.name as MaterialSlotName) || 'mat_skin');
       }
