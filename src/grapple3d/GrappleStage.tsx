@@ -1,3 +1,4 @@
+import { sampleAthletes } from './athletePlayback';
 import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
@@ -14,10 +15,9 @@ import {
   enforceCameraClearance,
   updateCameraCapsulePool,
 } from './cameraGuard';
-import { resolveFrameCollisions } from './collisionSolver';
 import { DEFAULT_GRAPPLE3D_CONFIG, Grapple3DConfig, resolveQualityTier } from './config';
 import { DecodedFrame, decodeFrameString, mirrorFrame } from './decoder';
-import { computeFrameCentroid, interpolateFramesCatmullRom, solvePlayerPose } from './poseSolver';
+import { computeFrameCentroid } from './poseSolver';
 import {
   createFighterRig,
   FighterRigInstance,
@@ -137,14 +137,10 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
   style,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const clipKey = `${frames.length}:${frames[0] ?? ''}:${frames[frames.length >> 1] ?? ''}:${frames[frames.length - 1] ?? ''}`;
+  const clipKey = useMemo(() => frames.join('|'), [frames]);
   const resolvedQuality = resolveQualityTier(config.quality);
 
-  const decodedFrames = useMemo<DecodedFrame[]>(() => {
-    const raw = frames.map(decodeFrameString);
-    if (!config.antiClip) return raw;
-    return raw.map((fr) => resolveFrameCollisions(fr, config.limbThicknessScale, 9));
-  }, [clipKey, config.antiClip, config.limbThicknessScale]);
+  const decodedFrames = useMemo<DecodedFrame[]>(() => frames.map(decodeFrameString), [clipKey]);
 
   const liveRef = useRef({
     decodedFrames,
@@ -416,13 +412,11 @@ export const GrappleStage: React.FC<GrappleStageProps> = ({
         }
 
         if (rigsRef.current && assetRef) {
-          let liveFrame = interpolateFramesCatmullRom(df, internalFrameRef.current);
-          if (st.config.antiClip && df.length > 1) {
-            liveFrame = resolveFrameCollisions(liveFrame, st.config.limbThicknessScale, 4);
-          }
-          if (st.mirror) liveFrame = mirrorFrame(liveFrame);
-          rigsRef.current[0].applyPose(solvePlayerPose(liveFrame[0], assetRef.meta.segments, st.config.limbThicknessScale, liveFrame[1]));
-          rigsRef.current[1].applyPose(solvePlayerPose(liveFrame[1], assetRef.meta.segments, st.config.limbThicknessScale, liveFrame[0]));
+          const { frame: liveFrame, poses } = sampleAthletes(
+            df, internalFrameRef.current, assetRef, st.config.limbThicknessScale, st.config.antiClip, st.mirror
+          );
+          rigsRef.current[0].applyPose(poses[0]);
+          rigsRef.current[1].applyPose(poses[1]);
           rigsRef.current[0].updateAoCapsules(liveFrame[0], liveFrame[1], st.config.limbThicknessScale);
           rigsRef.current[1].updateAoCapsules(liveFrame[1], liveFrame[0], st.config.limbThicknessScale);
           studio.updateFrameContact(liveFrame, computeFrameCentroid(liveFrame));

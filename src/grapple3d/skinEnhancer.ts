@@ -411,4 +411,3 @@ export function createProceduralMatVinylMaps(maxAniso = 8): ProceduralFabricMaps
     roughnessMap: setupTex(roughCanvas),
   };
 }
-

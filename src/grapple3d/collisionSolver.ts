@@ -54,7 +54,7 @@ function getCapsules(s: number): CapsuleSpec[] {
     { a: 'Core', b: 'LeftShoulder', radius: 0.100 * s, isChest: true },
     { a: 'Core', b: 'RightShoulder', radius: 0.100 * s, isChest: true },
     { a: 'LeftHip', b: 'RightHip', radius: 0.108 * s, isChest: false },
-    { a: 'Head', b: 'Head', radius: 0.115, isChest: false },
+    { a: 'Head', b: 'Head', radius: 0.126, isChest: false },
     { a: 'LeftShoulder', b: 'LeftElbow', radius: 0.058 * s, isChest: false },
     { a: 'RightShoulder', b: 'RightElbow', radius: 0.058 * s, isChest: false },
     { a: 'LeftElbow', b: 'LeftWrist', radius: 0.054, isChest: false },
@@ -90,6 +90,11 @@ const _vOrigFoot = new THREE.Vector3();
 const _vNewFoot = new THREE.Vector3();
 const _heelOffset = new THREE.Vector3();
 const _qFootRot = new THREE.Quaternion();
+const _vOrigArm = new THREE.Vector3();
+const _vNewArm = new THREE.Vector3();
+const _handOffset = new THREE.Vector3();
+const _fingOffset = new THREE.Vector3();
+const _qArmRot = new THREE.Quaternion();
 const _dw = new THREE.Vector3();
 
 const _acc: [Record<ActiveJoint, THREE.Vector3>, Record<ActiveJoint, THREE.Vector3>] = [
@@ -341,16 +346,27 @@ export function resolveFrameCollisions(
   for (let pi = 0; pi < 2; pi++) {
     writeChestForward(p[pi], _zFwd[pi]);
     enforceSelfArmTorsoClearance(p[pi], _zFwd[pi], thicknessScale, 0.015, 4);
-    // Sync Hand/Fingers rigidly to current solved Wrist BEFORE pair contact polish
-    // so palm+finger centroid clearance evaluates exact post-PBD world positions.
+    // Sync Hand/Fingers rigidly (with forearm swing rotation) BEFORE pair contact polish
+    // so palm+finger centroid clearance evaluates exact post-PBD world positions and natural wrist angle.
     const sidesInit: Array<'Left' | 'Right'> = ['Left', 'Right'];
     for (const s of sidesInit) {
+      const elbK = `${s}Elbow` as JointName;
       const wristK = `${s}Wrist` as JointName;
       const handK = `${s}Hand` as JointName;
       const fingK = `${s}Fingers` as JointName;
-      _dw.subVectors(p[pi][wristK], frame[pi][wristK]);
-      p[pi][handK].copy(frame[pi][handK]).add(_dw);
-      p[pi][fingK].copy(frame[pi][fingK]).add(_dw);
+      _vOrigArm.subVectors(frame[pi][wristK], frame[pi][elbK]);
+      _vNewArm.subVectors(p[pi][wristK], p[pi][elbK]);
+      _handOffset.subVectors(frame[pi][handK], frame[pi][wristK]);
+      _fingOffset.subVectors(frame[pi][fingK], frame[pi][wristK]);
+      if (_vOrigArm.lengthSq() > 1e-6 && _vNewArm.lengthSq() > 1e-6) {
+        _vOrigArm.normalize();
+        _vNewArm.normalize();
+        _qArmRot.setFromUnitVectors(_vOrigArm, _vNewArm);
+        _handOffset.applyQuaternion(_qArmRot);
+        _fingOffset.applyQuaternion(_qArmRot);
+      }
+      p[pi][handK].copy(p[pi][wristK]).add(_handOffset);
+      p[pi][fingK].copy(p[pi][wristK]).add(_fingOffset);
 
       // Keep own palm/fingers outside own skull (prevents buried hands in tight defensive frames)
       const minSelfHandHeadD = 0.148;
@@ -371,12 +387,23 @@ export function resolveFrameCollisions(
   for (let pi = 0; pi < 2; pi++) {
     const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
     for (const s of sides) {
+      const elbK = `${s}Elbow` as JointName;
       const wristK = `${s}Wrist` as JointName;
       const handK = `${s}Hand` as JointName;
       const fingK = `${s}Fingers` as JointName;
-      _dw.subVectors(p[pi][wristK], frame[pi][wristK]);
-      p[pi][handK].copy(frame[pi][handK]).add(_dw);
-      p[pi][fingK].copy(frame[pi][fingK]).add(_dw);
+      _vOrigArm.subVectors(frame[pi][wristK], frame[pi][elbK]);
+      _vNewArm.subVectors(p[pi][wristK], p[pi][elbK]);
+      _handOffset.subVectors(frame[pi][handK], frame[pi][wristK]);
+      _fingOffset.subVectors(frame[pi][fingK], frame[pi][wristK]);
+      if (_vOrigArm.lengthSq() > 1e-6 && _vNewArm.lengthSq() > 1e-6) {
+        _vOrigArm.normalize();
+        _vNewArm.normalize();
+        _qArmRot.setFromUnitVectors(_vOrigArm, _vNewArm);
+        _handOffset.applyQuaternion(_qArmRot);
+        _fingOffset.applyQuaternion(_qArmRot);
+      }
+      p[pi][handK].copy(p[pi][wristK]).add(_handOffset);
+      p[pi][fingK].copy(p[pi][wristK]).add(_fingOffset);
 
       // Rigidly rotate Heel offset around Ankle using solved Ankle->Toe orientation delta
       const ankK = `${s}Ankle` as JointName;
@@ -392,6 +419,46 @@ export function resolveFrameCollisions(
         _heelOffset.applyQuaternion(_qFootRot);
       }
       p[pi][heelK].copy(p[pi][ankK]).add(_heelOffset);
+    }
+  }
+
+  // Uniform floor-surface lift: guarantee neither athlete's soles, hips, glutes, back, or
+  // skull sink below y = 0 while preserving 100% exact inter-athlete contact & MIRROR parity.
+  let globalFloorPen = 0;
+  for (let pi = 0; pi < 2; pi++) {
+    const pl = p[pi];
+    const checkMin = (y: number, r: number) => {
+      const pen = r - y;
+      if (pen > globalFloorPen) globalFloorPen = pen;
+    };
+    const rAnkL = 0.063 + 0.040 * smoothstep(0.055, 0.020, Math.abs(pl.LeftAnkle.y - pl.LeftToe.y));
+    const rAnkR = 0.063 + 0.040 * smoothstep(0.055, 0.020, Math.abs(pl.RightAnkle.y - pl.RightToe.y));
+    checkMin(pl.LeftAnkle.y, rAnkL);
+    checkMin(pl.RightAnkle.y, rAnkR);
+    checkMin(pl.LeftHeel.y, 0.004);
+    checkMin(pl.RightHeel.y, 0.004);
+    checkMin(pl.LeftToe.y, 0.004);
+    checkMin(pl.RightToe.y, 0.004);
+    checkMin(pl.LeftKnee.y, 0.066);
+    checkMin(pl.RightKnee.y, 0.066);
+    checkMin(pl.LeftHip.y, 0.105);
+    checkMin(pl.RightHip.y, 0.105);
+    checkMin(pl.Core.y, 0.108);
+    checkMin(pl.Neck.y, 0.072);
+    checkMin(pl.Head.y, 0.115);
+    checkMin(pl.LeftShoulder.y, 0.090);
+    checkMin(pl.RightShoulder.y, 0.090);
+    checkMin(pl.LeftElbow.y, 0.056);
+    checkMin(pl.RightElbow.y, 0.056);
+    checkMin(pl.LeftWrist.y, 0.044);
+    checkMin(pl.RightWrist.y, 0.044);
+  }
+  if (globalFloorPen > 0) {
+    const lift = Math.min(0.12, globalFloorPen);
+    for (let pi = 0; pi < 2; pi++) {
+      for (const k of Object.keys(p[pi]) as JointName[]) {
+        p[pi][k].y += lift;
+      }
     }
   }
 
@@ -529,19 +596,31 @@ function enforcePairContactPolish(
   s: number,
   iterations = 12
 ): void {
-  // Calibrated to actual athlete.glb mesh surface thickness + 6..8 mm safety margin
-  const headR = 0.115;
+  // Calibrated to actual athlete.glb mesh surface thickness (face/nose protrusion) + safety margin
+  const headR = 0.126;
   const forearmR = 0.054;
   const handR = 0.055;
   const thighR = 0.098;
   const shinR = 0.064;
+  const footR = 0.042;
+  const chestR = 0.115 * s;
   const shoulderR = 0.086 * s;
 
   const minHandHandD = handR * 2 + 0.010;      // 0.120 m between palm+finger centroids (>= 10 mm gap)
-  const faHeadD = headR + forearmR + 0.012;    // 0.181 m
+  const faHeadD = headR + forearmR + 0.012;    // 0.192 m
+  const faFaD = forearmR * 2 + 0.006;          // 0.114 m forearm-vs-forearm
+  const footHeadD = footR + headR + 0.008;     // 0.176 m foot-vs-head
+  const footChD = footR + chestR + 0.008;      // ~0.156 m foot-vs-chest
+  const footFaD = footR + forearmR + 0.008;    // 0.104 m foot-vs-forearm
+  const shinFaD = shinR + forearmR + 0.006;    // 0.124 m shin-vs-forearm
+  const shinChD = shinR + chestR + 0.006;      // ~0.176 m shin-vs-chest
+  const thighChD = thighR + chestR + 0.006;    // ~0.210 m thigh-vs-chest
+  const handFaD = 0.042 + forearmR + 0.008;    // 0.104 m hand-vs-forearm
+  const handShinD = 0.042 + shinR + 0.006;     // 0.112 m hand-vs-shin
+  const handFootD = 0.042 + footR + 0.006;     // 0.090 m hand-vs-foot
   const shinThighD = thighR + shinR + 0.010;   // 0.172 m
-  const headShD = headR + shoulderR + 0.010;   // 0.204 m
-  const headThD = headR + thighR + 0.010;      // 0.223 m
+  const headShD = headR + shoulderR + 0.010;   // 0.215 m
+  const headThD = headR + thighR + 0.010;      // 0.234 m
 
   const sides: Array<'Left' | 'Right'> = ['Left', 'Right'];
 
@@ -603,6 +682,11 @@ function enforcePairContactPolish(
             p[pi][fk].x += dx;
             p[pi][fk].y += dy;
             p[pi][fk].z += dz;
+          } else if (k === 'LeftAnkle' || k === 'RightAnkle') {
+            const hk: JointName = k === 'LeftAnkle' ? 'LeftHeel' : 'RightHeel';
+            p[pi][hk].x += p[pi][k].x - prevX;
+            p[pi][hk].y += p[pi][k].y - prevY;
+            p[pi][hk].z += p[pi][k].z - prevZ;
           }
         }
       }
@@ -633,6 +717,7 @@ function enforcePairContactPolish(
         const wrA = `${sA}Wrist` as ActiveJoint;
         const knA = `${sA}Knee` as ActiveJoint;
         const anA = `${sA}Ankle` as ActiveJoint;
+        const toA = `${sA}Toe` as ActiveJoint;
         const shA = `${sA}Shoulder` as ActiveJoint;
         const hpA = `${sA}Hip` as ActiveJoint;
 
@@ -648,10 +733,36 @@ function enforcePairContactPolish(
           accPush(bIdx, 'Head', null, 0, -nx, -ny, -nz, pen * 0.28);
         }
 
-        // Shin (a) vs Thigh (b)
+        // Foot (a) vs Head (b)
+        const ftH = segSegClosestScratch(pA[anA], pA[toA], pB.Head, pB.Head);
+        _diff.subVectors(_pa, _pb);
+        d = _diff.length();
+        if (d < footHeadD && d > 1e-5) {
+          const pen = (footHeadD - d) * 0.70;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(aIdx, anA, toA, ftH.sc, nx, ny, nz, pen * 0.78);
+          accPush(bIdx, 'Head', null, 0, -nx, -ny, -nz, pen * 0.22);
+        }
+
+        // Foot (a) vs Chest (b)
+        const ftC = segSegClosestScratch(pA[anA], pA[toA], pB.Core, pB.Neck);
+        _diff.subVectors(_pa, _pb);
+        d = _diff.length();
+        if (d < footChD && d > 1e-5) {
+          const pen = (footChD - d) * 0.72;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(aIdx, anA, toA, ftC.sc, nx, ny, nz, pen * 0.85);
+          accPush(bIdx, 'Core', 'Neck', ftC.tc, -nx, -ny, -nz, pen * 0.15);
+        }
+
+        // Shin (a) vs Thigh (b), Forearm (a) vs Forearm (b), Foot (a) vs Forearm (b)
         for (const sB of sides) {
           const hpB = `${sB}Hip` as ActiveJoint;
           const knB = `${sB}Knee` as ActiveJoint;
+          const elB = `${sB}Elbow` as ActiveJoint;
+          const wrB = `${sB}Wrist` as ActiveJoint;
           const st = segSegClosestScratch(pA[knA], pA[anA], pB[hpB], pB[knB]);
           _diff.subVectors(_pa, _pb);
           d = _diff.length();
@@ -662,17 +773,111 @@ function enforcePairContactPolish(
             accPush(aIdx, knA, anA, st.sc, nx, ny, nz, pen * 0.58);
             accPush(bIdx, hpB, knB, st.tc, -nx, -ny, -nz, pen * 0.42);
           }
+          // Symmetric forearm-vs-forearm (only push aIdx per ordered pair)
+          const ff = segSegClosestScratch(pA[elA], pA[wrA], pB[elB], pB[wrB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < faFaD && d > 1e-5) {
+            const pen = (faFaD - d) * 0.50;
+            const inv = 1 / d;
+            accPush(aIdx, elA, wrA, ff.sc, _diff.x * inv, _diff.y * inv, _diff.z * inv, pen);
+          }
+          // Foot (a) vs Forearm (b)
+          const ftf = segSegClosestScratch(pA[anA], pA[toA], pB[elB], pB[wrB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < footFaD && d > 1e-5) {
+            const pen = (footFaD - d) * 0.72;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, anA, toA, ftf.sc, nx, ny, nz, pen * 0.65);
+            accPush(bIdx, elB, wrB, ftf.tc, -nx, -ny, -nz, pen * 0.35);
+          }
+          // Shin (a) vs Forearm (b)
+          const sf = segSegClosestScratch(pA[knA], pA[anA], pB[elB], pB[wrB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < shinFaD && d > 1e-5) {
+            const pen = (shinFaD - d) * 0.68;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, knA, anA, sf.sc, nx, ny, nz, pen * 0.50);
+            accPush(bIdx, elB, wrB, sf.tc, -nx, -ny, -nz, pen * 0.50);
+          }
+          // Hand (a) vs Shin (b) (wrist push carries hand/fingers rigidly in applyAcc)
+          const handAK = `${sA}Hand` as JointName;
+          const fingAK = `${sA}Fingers` as JointName;
+          const hSh = segSegClosestScratch(pA[handAK], pA[fingAK], pB[knB], pB[`${sB}Ankle` as ActiveJoint]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < handShinD && d > 1e-5) {
+            const pen = (handShinD - d) * 0.65;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, wrA, null, 0, nx, ny, nz, pen * 0.72);
+            accPush(bIdx, knB, `${sB}Ankle` as ActiveJoint, hSh.tc, -nx, -ny, -nz, pen * 0.28);
+          }
+          // Hand (a) vs Forearm (b)
+          const hFa = segSegClosestScratch(pA[handAK], pA[fingAK], pB[elB], pB[wrB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < handFaD && d > 1e-5) {
+            const pen = (handFaD - d) * 0.68;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, wrA, null, 0, nx, ny, nz, pen * 0.72);
+            accPush(bIdx, elB, wrB, hFa.tc, -nx, -ny, -nz, pen * 0.28);
+          }
+          // Hand (a) vs Foot (b) using full Heel->Toe segment
+          const anB = `${sB}Ankle` as ActiveJoint;
+          const toB = `${sB}Toe` as ActiveJoint;
+          const heelBK = `${sB}Heel` as JointName;
+          const hFt = segSegClosestScratch(pA[handAK], pA[fingAK], pB[heelBK], pB[toB]);
+          _diff.subVectors(_pa, _pb);
+          d = _diff.length();
+          if (d < handFootD && d > 1e-5) {
+            const pen = (handFootD - d) * 0.65;
+            const inv = 1 / d;
+            const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+            accPush(aIdx, wrA, null, 0, nx, ny, nz, pen * 0.68);
+            accPush(bIdx, anB, toB, hFt.tc, -nx, -ny, -nz, pen * 0.32);
+          }
         }
 
-        // Head (b) vs Shoulder (a) / Thigh (a) wedging
-        _diff.subVectors(pB.Head, pA[shA]);
+        // Shin (a) vs Chest (b)
+        const shC = segSegClosestScratch(pA[knA], pA[anA], pB.Core, pB.Neck);
+        _diff.subVectors(_pa, _pb);
         d = _diff.length();
-        if (d < headShD && d > 1e-5) {
-          const pen = (headShD - d) * 0.60;
+        if (d < shinChD && d > 1e-5) {
+          const pen = (shinChD - d) * 0.68;
           const inv = 1 / d;
           const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
-          accPush(bIdx, 'Head', null, 0, nx, ny, nz, pen * 0.72);
-          accPush(aIdx, shA, null, 0, -nx, -ny, -nz, pen * 0.28);
+          accPush(aIdx, knA, anA, shC.sc, nx, ny, nz, pen * 0.80);
+          accPush(bIdx, 'Core', 'Neck', shC.tc, -nx, -ny, -nz, pen * 0.20);
+        }
+
+        // Thigh (a) vs Chest (b)
+        const thC = segSegClosestScratch(pA[hpA], pA[knA], pB.Core, pB.Neck);
+        _diff.subVectors(_pa, _pb);
+        d = _diff.length();
+        if (d < thighChD && d > 1e-5) {
+          const pen = (thighChD - d) * 0.62;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(aIdx, hpA, knA, thC.sc, nx, ny, nz, pen * 0.72);
+          accPush(bIdx, 'Core', 'Neck', thC.tc, -nx, -ny, -nz, pen * 0.28);
+        }
+
+        // Head (b) vs UpperArm (a) segment (covers shoulder + bicep so head never buries in arm)
+        const hUa = segSegClosestScratch(pB.Head, pB.Head, pA[shA], pA[elA]);
+        _diff.subVectors(_pa, _pb);
+        d = _diff.length();
+        if (d < headShD && d > 1e-5) {
+          const pen = (headShD - d) * 0.64;
+          const inv = 1 / d;
+          const nx = _diff.x * inv, ny = _diff.y * inv, nz = _diff.z * inv;
+          accPush(bIdx, 'Head', null, 0, nx, ny, nz, pen * 0.70);
+          accPush(aIdx, shA, elA, hUa.tc, -nx, -ny, -nz, pen * 0.30);
         }
 
         const ht = segSegClosestScratch(pB.Head, pB.Head, pA[hpA], pA[knA]);

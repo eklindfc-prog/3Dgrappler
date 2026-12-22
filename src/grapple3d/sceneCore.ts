@@ -5,11 +5,9 @@ import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { GL_LINK_PATH } from './brandMark';
 import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES } from './config';
 import { DecodedFrame, PlayerJoints } from './decoder';
-import {
-  createJointDeformDrivers,
-  smoothAthleteJointWeights,
-  updateJointDeformDrivers,
-} from './jointDeformer';
+import { relaxAthleteWeights } from './athleteWeights';
+import { buildDqsGlslChunks, DQS_BONE_COUNT } from './dqsSkinning';
+import { surfaceOffsets } from './supportHeight';
 import { MAT_PANEL_CONFIG } from './matShaderMath';
 import { smoothAthleteGeometryNormals } from './normalSmoother';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
@@ -309,10 +307,9 @@ export function loadGrapplerAsset(assetBaseUrl = './assets'): Promise<LoadedGrap
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
+    relaxAthleteWeights(gltf.scene);
     // Compute position-welded smooth vertex normals + baked geometric cavity AO across seams
     smoothAthleteGeometryNormals(gltf.scene);
-    // Smooth shoulder, hip, and knee skinning weights across material/UV seams with strict X-symmetry
-    smoothAthleteJointWeights(gltf.scene);
     gltf.scene.userData.isGlbAthlete = true;
     return { templateRoot: gltf.scene, meta, textures, isGlbAthlete: true };
   })().catch((err) => {
@@ -826,17 +823,9 @@ interface UniformBag {
   uSelfA: { value: THREE.Vector3[] };
   uSelfB: { value: THREE.Vector3[] };
   uSelfR: { value: number[] };
-  uBoneDqR: { value: THREE.Vector4[] };
-  uBoneDqD: { value: THREE.Vector4[] };
-  uShoulderL: { value: THREE.Vector4 };
-  uShoulderR: { value: THREE.Vector4 };
-  uHipL: { value: THREE.Vector4 };
-  uHipR: { value: THREE.Vector4 };
-  uKneeL: { value: THREE.Vector4 };
-  uKneeR: { value: THREE.Vector4 };
+  uBoneRestPos: { value: THREE.Vector3[] };
 }
 
-const DQS_BONE_COUNT = 17;
 const _scratchColorA = new THREE.Color();
 const _scratchColorB = new THREE.Color();
 
@@ -878,14 +867,7 @@ function injectSkinnedAthleteShader(
     shader.uniforms.uSelfA = sharedUniforms.uSelfA;
     shader.uniforms.uSelfB = sharedUniforms.uSelfB;
     shader.uniforms.uSelfR = sharedUniforms.uSelfR;
-    shader.uniforms.uBoneDqR = sharedUniforms.uBoneDqR;
-    shader.uniforms.uBoneDqD = sharedUniforms.uBoneDqD;
-    shader.uniforms.uShoulderL = sharedUniforms.uShoulderL;
-    shader.uniforms.uShoulderR = sharedUniforms.uShoulderR;
-    shader.uniforms.uHipL = sharedUniforms.uHipL;
-    shader.uniforms.uHipR = sharedUniforms.uHipR;
-    shader.uniforms.uKneeL = sharedUniforms.uKneeL;
-    shader.uniforms.uKneeR = sharedUniforms.uKneeR;
+    shader.uniforms.uBoneRestPos = sharedUniforms.uBoneRestPos;
     if (hasBakedNormal) {
       shader.uniforms.uAthleteNormal = { value: athleteNormalTex };
     }
@@ -894,201 +876,13 @@ function injectSkinnedAthleteShader(
       shader.uniforms.uNeckSkinRough = { value: neckSkinRoughTex };
     }
 
-    const dqsParsVertex = `#include <skinning_pars_vertex>
-#ifdef USE_SKINNING
-uniform vec4 uBoneDqR[${DQS_BONE_COUNT}];
-uniform vec4 uBoneDqD[${DQS_BONE_COUNT}];
-uniform vec4 uShoulderL;
-uniform vec4 uShoulderR;
-uniform vec4 uHipL;
-uniform vec4 uHipR;
-uniform vec4 uKneeL;
-uniform vec4 uKneeR;
-
-vec3 glQuatRotateVec(vec4 q, vec3 v) {
-  return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
-}
-
-vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
-  vec3 r = glQuatRotateVec(qr, v);
-  vec3 t = 2.0 * (qd.xyz * qr.w - qr.xyz * qd.w + cross(qr.xyz, qd.xyz));
-  return r + t;
-}
-
-// X-symmetric bind-space Pose-Space Deformation (PSD) correctives for shoulders, hips, knees & elbows.
-// Strictly zero at rest pose and identical across material/UV seams (depends only on welded pos/normal).
-vec3 glComputeSideJointPsd(vec3 p, vec3 n, float sideSign, vec4 sh, vec4 hip, vec4 kn) {
-  float sx = p.x * sideSign;
-  if (sx < -0.025) return vec3(0.0);
-  float sideMask = smoothstep(-0.022, 0.028, sx);
-  float midLock = smoothstep(0.004, 0.036, abs(p.x));
-  vec3 delta = vec3(0.0);
-
-  // 1. SHOULDER & AXILLA (pivot at sx=0.168, y=1.460, z=0.0)
-  float shAct = sh.x + sh.y + sh.z + sh.w;
-  if (shAct > 0.001 && p.y > 1.25 && p.y < 1.57) {
-    float shBandY = smoothstep(1.26, 1.33, p.y) * (1.0 - smoothstep(1.50, 1.56, p.y));
-    float shBandX = smoothstep(0.065, 0.125, sx) * (1.0 - smoothstep(0.245, 0.305, sx));
-
-    // Deltoid cap volume lift during overhead elevation, cross-body reach & shoulder twist
-    float deltY = smoothstep(1.37, 1.43, p.y) * (1.0 - smoothstep(1.50, 1.555, p.y));
-    float deltX = smoothstep(0.125, 0.175, sx) * (1.0 - smoothstep(0.235, 0.285, sx));
-    float deltOut = smoothstep(0.05, 0.55, n.x * sideSign * 0.72 + n.y * 0.68);
-    float deltAmt = (sh.x * 0.78 + sh.y * 0.38 + sh.w * 0.22) * deltY * deltX * deltOut;
-    delta += vec3(sideSign * 0.70, 0.66, 0.08) * (0.0110 * deltAmt);
-
-    // Axilla (armpit) fold anti-pinch cushion
-    float axY = smoothstep(1.29, 1.355, p.y) * (1.0 - smoothstep(1.41, 1.465, p.y));
-    float axX = smoothstep(0.095, 0.145, sx) * (1.0 - smoothstep(0.195, 0.245, sx));
-    float axAmt = (sh.x * 0.58 + sh.y * 0.68 + sh.z * 0.58) * axY * axX;
-    vec3 axDir = normalize(n * 0.72 + vec3(sideSign * 0.42, -0.34, 0.08));
-    delta += axDir * (0.0085 * axAmt);
-
-    // Anterior pec-deltoid bridge decompression during cross-body reach
-    float antMask = smoothstep(0.025, 0.085, p.z) * shBandY * shBandX;
-    delta += normalize(n * 0.65 + vec3(sideSign * 0.22, 0.14, 0.72)) * (0.0065 * sh.y * antMask);
-
-    // Posterior rear-deltoid / scapular cushion during posterior arm extension
-    float postMask = smoothstep(-0.025, -0.085, p.z) * shBandY * shBandX;
-    delta += normalize(n * 0.65 + vec3(sideSign * 0.24, 0.10, -0.72)) * (0.0065 * sh.z * postMask);
-  }
-
-  // 2. HIP, INGUINAL CREASE, GLUTE & ADDUCTOR (pivot at sx=0.114, y=0.920, z=0.0)
-  float hipAct = hip.x + hip.y + hip.z + hip.w;
-  if (hipAct > 0.001 && p.y > 0.70 && p.y < 1.06) {
-    float hipFlexPow = pow(clamp(hip.x, 0.0, 1.0), 1.15);
-
-    // Anterior inguinal hip-crease anti-pinch (prevents deep guard/tuck abdominal folding)
-    float ingY = smoothstep(0.81, 0.885, p.y) * (1.0 - smoothstep(0.955, 1.025, p.y));
-    float ingX = smoothstep(0.020, 0.070, sx) * (1.0 - smoothstep(0.160, 0.215, sx));
-    float ingZ = smoothstep(0.005, 0.065, p.z);
-    float ingAmt = hipFlexPow * ingY * ingX * ingZ;
-    delta += vec3(sideSign * 0.20 * midLock, 0.14, 0.96) * (0.0115 * ingAmt);
-
-    // Posterior gluteal & sub-gluteal volume preservation during hip flexion & abduction
-    float gluteY = smoothstep(0.75, 0.835, p.y) * (1.0 - smoothstep(0.945, 1.015, p.y));
-    float gluteX = sideMask * (1.0 - smoothstep(0.165, 0.225, sx));
-    float gluteZ = smoothstep(-0.015, -0.075, p.z);
-    float gluteAmt = (hip.x * 0.88 + hip.y * 0.28) * gluteY * gluteX * gluteZ;
-    delta += vec3(sideSign * 0.18 * midLock, -0.22, -0.95) * (0.0120 * gluteAmt);
-
-    // Lateral trochanter / iliac-crest cushion during hip abduction (wide guard / splits)
-    float latY = smoothstep(0.81, 0.88, p.y) * (1.0 - smoothstep(0.96, 1.03, p.y));
-    float latX = smoothstep(0.115, 0.160, sx) * (1.0 - smoothstep(0.205, 0.245, sx));
-    float latAmt = (hip.y * 0.82 + hip.x * 0.24) * latY * latX;
-    delta += vec3(sideSign * 0.88, 0.26, 0.0) * (0.0075 * latAmt);
-
-    // Medial upper-thigh / adductor crease decompression during splits & cross-midline passes
-    float medY = smoothstep(0.73, 0.80, p.y) * (1.0 - smoothstep(0.885, 0.945, p.y));
-    float medX = sideMask * (1.0 - smoothstep(0.078, 0.118, sx));
-    float medAmt = (hip.y * 0.65 + hip.w * 0.55 + hip.x * 0.22) * medY * medX;
-    delta += vec3(n.x * midLock, n.y, n.z) * (0.0058 * medAmt);
-
-    // Posterior hip-extension bridge fill
-    float extY = smoothstep(0.80, 0.88, p.y) * (1.0 - smoothstep(0.95, 1.01, p.y));
-    delta += vec3(sideSign * 0.14 * midLock, 0.12, -0.96) * (0.0065 * hip.z * extY * gluteX * gluteZ);
-  }
-
-  // 3. KNEE & POPLITEAL FOSSA (pivot at sx=0.122, y=0.487, z=0.015; sloped leg centerline)
-  if (kn.x > 0.001 && p.y > 0.30 && p.y < 0.68) {
-    float legT = clamp((p.y - 0.10) / 0.56, 0.0, 1.0);
-    float legCenterX = mix(0.178, 0.128, legT);
-    float legCenterZ = mix(-0.060, 0.008, legT);
-    float zRel = p.z - legCenterZ;
-    float latRel = sx - legCenterX;
-    float legXMask = smoothstep(0.045, 0.085, sx) * (1.0 - smoothstep(0.215, 0.265, sx));
-    float kneePow = pow(clamp(kn.x, 0.0, 1.0), 1.20);
-
-    // Anterior patella volume preservation (stops kneecap flattening at 120-150 deg bends)
-    float patY = smoothstep(0.425, 0.472, p.y) * (1.0 - smoothstep(0.515, 0.565, p.y));
-    float patZ = smoothstep(0.005, 0.045, zRel);
-    float patAmt = kn.x * patY * patZ * legXMask;
-    delta += vec3(0.0, 0.08, 0.99) * (0.0108 * patAmt);
-
-    // Posterior popliteal fossa anti-pinch: lateral soft-tissue spreading + gentle posterior lift
-    float popY = smoothstep(0.415, 0.468, p.y) * (1.0 - smoothstep(0.515, 0.565, p.y));
-    float popZ = smoothstep(-0.012, -0.052, zRel);
-    float popAmt = kneePow * popY * popZ * legXMask;
-    float spreadDir = clamp(latRel / 0.032, -1.0, 1.0) * sideSign;
-    delta += vec3(spreadDir * 0.0086, 0.0, 0.0) * popAmt;
-    delta += n * (0.0044 * popAmt);
-
-    // Distal anterior quad & upper gastrocnemius calf anatomical bulge during deep knee flexion
-    float quadY = smoothstep(0.535, 0.585, p.y) * (1.0 - smoothstep(0.625, 0.675, p.y));
-    float calfY = smoothstep(0.315, 0.365, p.y) * (1.0 - smoothstep(0.410, 0.455, p.y));
-    delta += n * (0.0045 * kn.x * legXMask * (quadY * patZ + calfY * popZ));
-  }
-
-  // 4. ELBOW ANTECUBITAL CREASE (pivot at sx=0.275, y=1.191, z=0.0)
-  if (kn.y > 0.001 && p.y > 1.12 && p.y < 1.29) {
-    float elbY = smoothstep(1.13, 1.18, p.y) * (1.0 - smoothstep(1.22, 1.275, p.y));
-    float elbX = smoothstep(0.205, 0.245, sx) * (1.0 - smoothstep(0.325, 0.375, sx));
-    float elbAmt = pow(clamp(kn.y, 0.0, 1.0), 1.20) * elbY * elbX;
-    delta += n * (0.0052 * elbAmt);
-  }
-
-  return delta * sideMask;
-}
-
-vec3 glComputeJointPsd(vec3 p, vec3 n) {
-  return glComputeSideJointPsd(p, n, 1.0, uShoulderL, uHipL, uKneeL)
-       + glComputeSideJointPsd(p, n, -1.0, uShoulderR, uHipR, uKneeR);
-}
-#endif`;
-
-    const dqsSkinNormalVertex = `#ifdef USE_SKINNING
-  vec4 dqsQr0 = uBoneDqR[int(skinIndex.x)];
-  vec4 dqsQr1 = uBoneDqR[int(skinIndex.y)];
-  vec4 dqsQr2 = uBoneDqR[int(skinIndex.z)];
-  vec4 dqsQr3 = uBoneDqR[int(skinIndex.w)];
-
-  vec4 dqsQd0 = uBoneDqD[int(skinIndex.x)];
-  vec4 dqsQd1 = uBoneDqD[int(skinIndex.y)];
-  vec4 dqsQd2 = uBoneDqD[int(skinIndex.z)];
-  vec4 dqsQd3 = uBoneDqD[int(skinIndex.w)];
-
-  // Antipodal shortest-hemisphere alignment relative to dominant-weight bone
-  vec4 dqsQrRef = dqsQr0;
-  float dqsMaxW = skinWeight.x;
-  if (skinWeight.y > dqsMaxW) { dqsMaxW = skinWeight.y; dqsQrRef = dqsQr1; }
-  if (skinWeight.z > dqsMaxW) { dqsMaxW = skinWeight.z; dqsQrRef = dqsQr2; }
-  if (skinWeight.w > dqsMaxW) { dqsQrRef = dqsQr3; }
-  if (dot(dqsQrRef, dqsQr0) < 0.0) { dqsQr0 = -dqsQr0; dqsQd0 = -dqsQd0; }
-  if (dot(dqsQrRef, dqsQr1) < 0.0) { dqsQr1 = -dqsQr1; dqsQd1 = -dqsQd1; }
-  if (dot(dqsQrRef, dqsQr2) < 0.0) { dqsQr2 = -dqsQr2; dqsQd2 = -dqsQd2; }
-  if (dot(dqsQrRef, dqsQr3) < 0.0) { dqsQr3 = -dqsQr3; dqsQd3 = -dqsQd3; }
-
-  vec4 dqsBlendQr = dqsQr0 * skinWeight.x + dqsQr1 * skinWeight.y + dqsQr2 * skinWeight.z + dqsQr3 * skinWeight.w;
-  vec4 dqsBlendQd = dqsQd0 * skinWeight.x + dqsQd1 * skinWeight.y + dqsQd2 * skinWeight.z + dqsQd3 * skinWeight.w;
-  float dqsNorm = length(dqsBlendQr);
-  float dqsInvNorm = dqsNorm > 1e-6 ? 1.0 / dqsNorm : 1.0;
-  dqsBlendQr *= dqsInvNorm;
-  dqsBlendQd *= dqsInvNorm;
-
-  objectNormal = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectNormal);
-  #ifdef USE_TANGENT
-    objectTangent = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectTangent);
-  #endif
-#endif`;
-
-    const dqsSkinVertex = `#ifdef USE_SKINNING
-  vec4 skinVertex = bindMatrix * vec4(transformed, 1.0);
-  // Pure rigid Dual Quaternion Skinning (zero pivot drift, zero candy-wrapper pinching)
-  vec3 dqsRigidPos = glDualQuatTransform(dqsBlendQr, dqsBlendQd, skinVertex.xyz);
-  // Exact bone-length / limb-thickness residual (0.0 at rest pose & rigid bends!)
-  vec3 dqsScaleDelta =
-    ((boneMatX * skinVertex).xyz - glDualQuatTransform(dqsQr0, dqsQd0, skinVertex.xyz)) * skinWeight.x +
-    ((boneMatY * skinVertex).xyz - glDualQuatTransform(dqsQr1, dqsQd1, skinVertex.xyz)) * skinWeight.y +
-    ((boneMatZ * skinVertex).xyz - glDualQuatTransform(dqsQr2, dqsQd2, skinVertex.xyz)) * skinWeight.z +
-    ((boneMatW * skinVertex).xyz - glDualQuatTransform(dqsQr3, dqsQd3, skinVertex.xyz)) * skinWeight.w;
-  transformed = (bindMatrixInverse * vec4(dqsRigidPos + dqsScaleDelta, 1.0)).xyz;
-#endif`;
-
+    const { dqsParsVertex, dqsSkinNormalVertex, dqsSkinVertex } = buildDqsGlslChunks(DQS_BONE_COUNT);
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
         uniform float uLimbScale;
+        attribute vec3 jointOffset;
         varying vec3 vBindPos;
         varying vec3 vBindNorm;
         varying vec3 vWorldPosAO;
@@ -1096,16 +890,8 @@ vec3 glComputeJointPsd(vec3 p, vec3 n) {
         ${needsAthleteUv ? 'varying vec2 vAthleteUv;' : ''}`
       )
       .replace('#include <skinning_pars_vertex>', dqsParsVertex)
-      .replace(
-        '#include <beginnormal_vertex>',
-        `#include <beginnormal_vertex>
-        #ifdef USE_SKINNING
-          vec3 glPsdOffset = glComputeJointPsd(position, normalize(objectNormal));
-          objectNormal = normalize(objectNormal + glPsdOffset * 5.8);
-        #endif`
-      )
       .replace('#include <skinnormal_vertex>', dqsSkinNormalVertex)
-      .replace('#include <skinning_vertex>', dqsSkinVertex)
+      .replace('#include <skinning_vertex>', dqsSkinVertex + '\ntransformed += jointOffset;')
       .replace(
         '#include <defaultnormal_vertex>',
         `#include <defaultnormal_vertex>
@@ -1116,9 +902,6 @@ vec3 glComputeJointPsd(vec3 p, vec3 n) {
         `#include <begin_vertex>
         vBindPos = position;
         vBindNorm = normalize(normal);
-        #ifdef USE_SKINNING
-          transformed += glPsdOffset;
-        #endif
         ${needsAthleteUv ? 'vAthleteUv = uv;' : ''}`
       )
       .replace(
@@ -1971,9 +1754,7 @@ export function createFighterRig(
   const selfB = [new THREE.Vector3(0, -10, 0), new THREE.Vector3(0, -10, 0)];
   const selfR = [0, 0];
 
-  const boneDqR = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 1));
-  const boneDqD = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 0));
-  const jointDrivers = createJointDeformDrivers();
+  const boneRestPos = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector3());
 
   const sharedUniforms: UniformBag = {
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
@@ -1994,14 +1775,7 @@ export function createFighterRig(
     uSelfA: { value: selfA },
     uSelfB: { value: selfB },
     uSelfR: { value: selfR },
-    uBoneDqR: { value: boneDqR },
-    uBoneDqD: { value: boneDqD },
-    uShoulderL: { value: jointDrivers.shoulderL },
-    uShoulderR: { value: jointDrivers.shoulderR },
-    uHipL: { value: jointDrivers.hipL },
-    uHipR: { value: jointDrivers.hipR },
-    uKneeL: { value: jointDrivers.kneeL },
-    uKneeR: { value: jointDrivers.kneeR },
+    uBoneRestPos: { value: boneRestPos },
   };
 
   const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial; slot: MaterialSlotName }> = [];
@@ -2134,9 +1908,25 @@ export function createFighterRig(
   const bonesByName: Record<string, THREE.Object3D> = {};
   const axesHelpers: THREE.AxesHelper[] = [];
   let skeletonBones: THREE.Bone[] = [];
+  const surfaces: THREE.BufferGeometry[] = [];
+  function updateOffsets(pose?: SolvedPlayerPose) {
+    const data = pose && surfaceOffsets(pose);
+    surfaces.forEach((geometry, i) => {
+      const attr = geometry.getAttribute('jointOffset');
+      if (data) attr.array.set(data[i]);
+      else attr.array.fill(0);
+      attr.needsUpdate = true;
+    });
+  }
 
   group.traverse((obj) => {
     if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Mesh) {
+      if (obj instanceof THREE.SkinnedMesh) {
+        obj.geometry = obj.geometry.clone();
+        const deltas = new Float32Array(obj.geometry.attributes.position.count * 3);
+        obj.geometry.setAttribute('jointOffset', new THREE.BufferAttribute(deltas, 3).setUsage(THREE.DynamicDrawUsage));
+        surfaces.push(obj.geometry);
+      }
       if (obj instanceof THREE.SkinnedMesh && skeletonBones.length === 0 && obj.skeleton?.bones?.length) {
         skeletonBones = obj.skeleton.bones;
       }
@@ -2161,43 +1951,20 @@ export function createFighterRig(
     }
   });
 
-  // Precompute rest-pose quaternions, inverses & positions in exact JOINTS_0 order for zero-drift rigid DQS + PSD
-  const restQuats = skeletonBones.map((b) => {
-    const seg = asset.meta.segments[b.name];
-    if (!seg) return new THREE.Quaternion();
-    const [x, y, z, w] = seg.restQuaternionXYZW;
-    return new THREE.Quaternion(x, y, z, w).normalize();
-  });
-  const restQuatsInv = restQuats.map((q) => q.clone().invert());
-  const restPositions = skeletonBones.map((b) => {
-    const seg = asset.meta.segments[b.name];
-    return seg ? new THREE.Vector3(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]) : new THREE.Vector3();
-  });
-  const _dqQ = new THREE.Quaternion();
-  const _dqT = new THREE.Vector3();
-  const syncRigidDualQuats = () => {
-    const n = Math.min(DQS_BONE_COUNT, skeletonBones.length);
-    for (let i = 0; i < n; i++) {
-      const b = skeletonBones[i];
-      _dqQ.copy(b.quaternion).multiply(restQuatsInv[i]).normalize();
-      _dqT.copy(restPositions[i]).applyQuaternion(_dqQ);
-      const tx = b.position.x - _dqT.x;
-      const ty = b.position.y - _dqT.y;
-      const tz = b.position.z - _dqT.z;
-      boneDqR[i].set(_dqQ.x, _dqQ.y, _dqQ.z, _dqQ.w);
-      boneDqD[i].set(
-        0.5 * (tx * _dqQ.w + ty * _dqQ.z - tz * _dqQ.y),
-        0.5 * (ty * _dqQ.w + tz * _dqQ.x - tx * _dqQ.z),
-        0.5 * (tz * _dqQ.w + tx * _dqQ.y - ty * _dqQ.x),
-        0.5 * (-tx * _dqQ.x - ty * _dqQ.y - tz * _dqQ.z)
-      );
+  // Populate static rest-pose bone pivots in exact JOINTS_0 order so GPU DQS extracts
+  // scale-free rigid dual quaternions directly from each boneMatrix column anchored at its pivot.
+  const restPivotCount = Math.min(DQS_BONE_COUNT, skeletonBones.length);
+  for (let i = 0; i < restPivotCount; i++) {
+    const seg = asset.meta.segments[skeletonBones[i].name];
+    if (seg) {
+      boneRestPos[i].set(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]);
     }
-    updateJointDeformDrivers(jointDrivers, skeletonBones, restQuats, restQuatsInv);
-  };
+  }
 
   return {
     group,
     applyPose(pose: SolvedPlayerPose) {
+      updateOffsets(pose);
       for (const [name, tf] of Object.entries(pose)) {
         const bone = bonesByName[name];
         if (!bone) continue;
@@ -2205,9 +1972,9 @@ export function createFighterRig(
         bone.quaternion.copy(tf.quaternion);
         bone.scale.copy(tf.scale);
       }
-      syncRigidDualQuats();
     },
     applyRestPose() {
+      updateOffsets();
       for (const [name, info] of Object.entries(asset.meta.segments)) {
         const bone = bonesByName[name];
         if (!bone) continue;
@@ -2220,7 +1987,6 @@ export function createFighterRig(
         );
         bone.scale.set(1, 1, 1);
       }
-      syncRigidDualQuats();
     },
     updateAoCapsules(selfPl: PlayerJoints | null, oppPl: PlayerJoints | null, s = 0.92) {
       if (!oppPl) {
@@ -2318,6 +2084,7 @@ export function createFighterRig(
       }
     },
     dispose() {
+      for (const surface of surfaces) surface.dispose();
       for (const { mat } of createdMaterials) mat.dispose();
       for (const a of axesHelpers) {
         a.parent?.remove(a);
