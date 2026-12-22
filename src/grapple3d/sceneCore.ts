@@ -1,3 +1,5 @@
+import { surfaceOffsets } from './supportHeight';
+import { relaxAthleteWeights } from './athleteWeights';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -5,6 +7,7 @@ import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 import { GL_LINK_PATH } from './brandMark';
 import { Grapple3DConfig, PlayerPalette, ResolvedQuality, resolveQualityTier, THEME_SURFACES, USE_GLB_ATHLETE } from './config';
 import { DecodedFrame, PlayerJoints } from './decoder';
+import { buildDqsGlslChunks, DQS_BONE_COUNT } from './dqsSkinning';
 import { MAT_PANEL_CONFIG } from './matShaderMath';
 import { smoothAthleteGeometryNormals } from './normalSmoother';
 import { SegmentMetaFile, SolvedPlayerPose } from './poseSolver';
@@ -309,6 +312,7 @@ export function loadGrapplerAsset(
     ]);
     if (!metaRes.ok) throw new Error(`Failed to load ${base}/segment_meta.json (${metaRes.status})`);
     const meta = (await metaRes.json()) as SegmentMetaFile;
+    if (useGlbAthlete) relaxAthleteWeights(gltf.scene);
     // Compute position-welded smooth vertex normals across UV & material seams (topology/UVs/weights untouched)
     smoothAthleteGeometryNormals(gltf.scene);
     gltf.scene.userData.isGlbAthlete = useGlbAthlete;
@@ -822,11 +826,8 @@ interface UniformBag {
   uSelfA: { value: THREE.Vector3[] };
   uSelfB: { value: THREE.Vector3[] };
   uSelfR: { value: number[] };
-  uBoneDqR: { value: THREE.Vector4[] };
-  uBoneDqD: { value: THREE.Vector4[] };
+  uBoneRestPos: { value: THREE.Vector3[] };
 }
-
-const DQS_BONE_COUNT = 17;
 
 function kitModeToFloat(mode: Grapple3DConfig['kitStyle']): number {
   if (mode === 'long') return 1.0;
@@ -849,11 +850,11 @@ function injectSkinnedAthleteShader(
   const cacheKey =
     slot === 'mat_head'
       ? isGlbAthlete
-        ? 'gl-v109-dqsr-glb-skinned-mat_head-sculpted'
-        : 'gl-v109-dqsr-skinned-mat_head-mannequin'
+        ? 'gl-v110-coldqs-glb-skinned-mat_head-sculpted'
+        : 'gl-v110-coldqs-skinned-mat_head-mannequin'
       : isGlbAthlete
-        ? `gl-v109-dqsr-glb-skinned-${slot}`
-        : `gl-v109-dqsr-skinned-${slot}`;
+        ? `gl-v110-coldqs-glb-skinned-${slot}`
+        : `gl-v110-coldqs-skinned-${slot}`;
   mat.customProgramCacheKey = () => cacheKey;
   mat.onBeforeCompile = (shader) => {
     shader.uniforms.uKitMode = sharedUniforms.uKitMode;
@@ -872,8 +873,7 @@ function injectSkinnedAthleteShader(
     shader.uniforms.uSelfA = sharedUniforms.uSelfA;
     shader.uniforms.uSelfB = sharedUniforms.uSelfB;
     shader.uniforms.uSelfR = sharedUniforms.uSelfR;
-    shader.uniforms.uBoneDqR = sharedUniforms.uBoneDqR;
-    shader.uniforms.uBoneDqD = sharedUniforms.uBoneDqD;
+    shader.uniforms.uBoneRestPos = sharedUniforms.uBoneRestPos;
     if (hasBakedNormal) {
       shader.uniforms.uAthleteNormal = { value: athleteNormalTex };
     }
@@ -882,75 +882,14 @@ function injectSkinnedAthleteShader(
       shader.uniforms.uNeckSkinRough = { value: neckSkinRoughTex };
     }
 
-    const dqsParsVertex = `#include <skinning_pars_vertex>
-#ifdef USE_SKINNING
-uniform vec4 uBoneDqR[${DQS_BONE_COUNT}];
-uniform vec4 uBoneDqD[${DQS_BONE_COUNT}];
-
-vec3 glQuatRotateVec(vec4 q, vec3 v) {
-  return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
-}
-
-vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
-  vec3 r = glQuatRotateVec(qr, v);
-  vec3 t = 2.0 * (qd.xyz * qr.w - qr.xyz * qd.w + cross(qr.xyz, qd.xyz));
-  return r + t;
-}
-#endif`;
-
-    const dqsSkinNormalVertex = `#ifdef USE_SKINNING
-  vec4 dqsQr0 = uBoneDqR[int(skinIndex.x)];
-  vec4 dqsQr1 = uBoneDqR[int(skinIndex.y)];
-  vec4 dqsQr2 = uBoneDqR[int(skinIndex.z)];
-  vec4 dqsQr3 = uBoneDqR[int(skinIndex.w)];
-
-  vec4 dqsQd0 = uBoneDqD[int(skinIndex.x)];
-  vec4 dqsQd1 = uBoneDqD[int(skinIndex.y)];
-  vec4 dqsQd2 = uBoneDqD[int(skinIndex.z)];
-  vec4 dqsQd3 = uBoneDqD[int(skinIndex.w)];
-
-  // Antipodal shortest-hemisphere alignment relative to dominant-weight bone
-  vec4 dqsQrRef = dqsQr0;
-  float dqsMaxW = skinWeight.x;
-  if (skinWeight.y > dqsMaxW) { dqsMaxW = skinWeight.y; dqsQrRef = dqsQr1; }
-  if (skinWeight.z > dqsMaxW) { dqsMaxW = skinWeight.z; dqsQrRef = dqsQr2; }
-  if (skinWeight.w > dqsMaxW) { dqsQrRef = dqsQr3; }
-  if (dot(dqsQrRef, dqsQr0) < 0.0) { dqsQr0 = -dqsQr0; dqsQd0 = -dqsQd0; }
-  if (dot(dqsQrRef, dqsQr1) < 0.0) { dqsQr1 = -dqsQr1; dqsQd1 = -dqsQd1; }
-  if (dot(dqsQrRef, dqsQr2) < 0.0) { dqsQr2 = -dqsQr2; dqsQd2 = -dqsQd2; }
-  if (dot(dqsQrRef, dqsQr3) < 0.0) { dqsQr3 = -dqsQr3; dqsQd3 = -dqsQd3; }
-
-  vec4 dqsBlendQr = dqsQr0 * skinWeight.x + dqsQr1 * skinWeight.y + dqsQr2 * skinWeight.z + dqsQr3 * skinWeight.w;
-  vec4 dqsBlendQd = dqsQd0 * skinWeight.x + dqsQd1 * skinWeight.y + dqsQd2 * skinWeight.z + dqsQd3 * skinWeight.w;
-  float dqsNorm = length(dqsBlendQr);
-  float dqsInvNorm = dqsNorm > 1e-6 ? 1.0 / dqsNorm : 1.0;
-  dqsBlendQr *= dqsInvNorm;
-  dqsBlendQd *= dqsInvNorm;
-
-  objectNormal = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectNormal);
-  #ifdef USE_TANGENT
-    objectTangent = mat3(bindMatrixInverse) * glQuatRotateVec(dqsBlendQr, mat3(bindMatrix) * objectTangent);
-  #endif
-#endif`;
-
-    const dqsSkinVertex = `#ifdef USE_SKINNING
-  vec4 skinVertex = bindMatrix * vec4(transformed, 1.0);
-  // Pure rigid Dual Quaternion Skinning (zero pivot drift, zero candy-wrapper pinching)
-  vec3 dqsRigidPos = glDualQuatTransform(dqsBlendQr, dqsBlendQd, skinVertex.xyz);
-  // Exact bone-length / limb-thickness residual (0.0 at rest pose & rigid bends!)
-  vec3 dqsScaleDelta =
-    ((boneMatX * skinVertex).xyz - glDualQuatTransform(dqsQr0, dqsQd0, skinVertex.xyz)) * skinWeight.x +
-    ((boneMatY * skinVertex).xyz - glDualQuatTransform(dqsQr1, dqsQd1, skinVertex.xyz)) * skinWeight.y +
-    ((boneMatZ * skinVertex).xyz - glDualQuatTransform(dqsQr2, dqsQd2, skinVertex.xyz)) * skinWeight.z +
-    ((boneMatW * skinVertex).xyz - glDualQuatTransform(dqsQr3, dqsQd3, skinVertex.xyz)) * skinWeight.w;
-  transformed = (bindMatrixInverse * vec4(dqsRigidPos + dqsScaleDelta, 1.0)).xyz;
-#endif`;
+    const { dqsParsVertex, dqsSkinNormalVertex, dqsSkinVertex } = buildDqsGlslChunks(DQS_BONE_COUNT);
 
     shader.vertexShader = shader.vertexShader
       .replace(
         '#include <common>',
         `#include <common>
         uniform float uLimbScale;
+        ${isGlbAthlete ? 'attribute vec3 jointOffset;' : ''}
         varying vec3 vBindPos;
         varying vec3 vBindNorm;
         varying vec3 vWorldPosAO;
@@ -959,7 +898,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
       )
       .replace('#include <skinning_pars_vertex>', dqsParsVertex)
       .replace('#include <skinnormal_vertex>', dqsSkinNormalVertex)
-      .replace('#include <skinning_vertex>', dqsSkinVertex)
+      .replace('#include <skinning_vertex>', isGlbAthlete ? dqsSkinVertex + '\ntransformed += jointOffset;' : dqsSkinVertex)
       .replace(
         '#include <defaultnormal_vertex>',
         `#include <defaultnormal_vertex>
@@ -1291,7 +1230,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float skCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float skCollarD = vBindPos.y - skCollarY;
         float skCollarAA = max(0.0009, fwidth(skCollarD) * 1.15);
-        float skNeckMask = 1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x));
+        float skNeckMask = 1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x));
         float skInCollar = (1.0 - smoothstep(-skCollarAA, skCollarAA, skCollarD)) * smoothstep(-0.028 - skCollarAA, -0.025 + skCollarAA, skCollarD) * skNeckMask;
         float skCollarRib = 0.94 + 0.06 * cos(atan(vBindPos.z, vBindPos.x) * 36.0);
         float skBevel = exp(-0.5 * pow((skCollarD + 0.0015) / 0.0022, 2.0)) * skInCollar;
@@ -1306,7 +1245,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float skRCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float skRCollarD = vBindPos.y - skRCollarY;
         float skRCollarAA = max(0.0009, fwidth(skRCollarD) * 1.15);
-        float skRInCollar = (1.0 - smoothstep(-skRCollarAA, skRCollarAA, skRCollarD)) * smoothstep(-0.028 - skRCollarAA, -0.025 + skRCollarAA, skRCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        float skRInCollar = (1.0 - smoothstep(-skRCollarAA, skRCollarAA, skRCollarD)) * smoothstep(-0.028 - skRCollarAA, -0.025 + skRCollarAA, skRCollarD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
         roughnessFactor = mix(roughnessFactor, 0.88, skRInCollar);`;
     } else if (slot === 'mat_palm') {
       colorChunk = `#include <color_fragment>
@@ -1332,7 +1271,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float collarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float collarDist = vBindPos.y - collarY;
         float collarEdgeAA = max(0.0009, fwidth(collarDist) * 1.15);
-        float neckRegionMask = 1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x));
+        float neckRegionMask = 1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x));
         float skinAboveCollar = smoothstep(-collarEdgeAA, collarEdgeAA, collarDist) * neckRegionMask;
 
         if (uKitMode < 1.5) {
@@ -1445,7 +1384,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float rgCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float rgCollarDist = vBindPos.y - rgCollarY;
         float rgCollarAA = max(0.0009, fwidth(rgCollarDist) * 1.15);
-        float rgSkinAbove = smoothstep(-rgCollarAA, rgCollarAA, rgCollarDist) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        float rgSkinAbove = smoothstep(-rgCollarAA, rgCollarAA, rgCollarDist) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
         float rgRaglan = smoothstep(-0.006, 0.008, abs(vBindPos.x) + 0.667 * (vBindPos.y - 1.385) - 0.168);
         float rgSidePanel = smoothstep(0.110, 0.148, abs(vBindPos.x)) * smoothstep(1.40, 1.34, vBindPos.y) * (1.0 - rgRaglan);
         float rgMainBand = smoothstep(1.358, 1.362, vBindPos.y) * smoothstep(1.394, 1.390, vBindPos.y) * (1.0 - rgRaglan);
@@ -1547,7 +1486,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         vec3 rimDirW = normalize(vec3(-2.6, 2.15, -3.2));
         float skinNDL = dot(nWrap, keyDirW);
         float wrapMask = smoothstep(-0.55, 0.35, skinNDL) * (1.0 - smoothstep(0.22, 0.88, skinNDL));
-        float skinWeight = ${slot === 'mat_arm_lower' || slot === 'mat_leg_lower' ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : slot === 'mat_skin' ? '(1.0 - (1.0 - smoothstep(-max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0)))) * smoothstep(-0.028 - max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), -0.025 + max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x))))' : '1.0'};
+        float skinWeight = ${slot === 'mat_arm_lower' || slot === 'mat_leg_lower' ? '(uKitMode > 0.5 && uKitMode < 1.5 ? 0.0 : 1.0)' : slot === 'mat_skin' ? '(1.0 - (1.0 - smoothstep(-max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0)))) * smoothstep(-0.028 - max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), -0.025 + max(0.0009, fwidth(vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * 1.15), vBindPos.y - (1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0))) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x))))' : '1.0'};
         vec3 sssTint = vec3(0.92, 0.35, 0.19);
         reflectedLight.directDiffuse += diffuseColor.rgb * sssTint * wrapMask * 0.15 * skinWeight;
         // Controlled grazing rim edge separation (suppressed on key-lit faces to prevent blown-out thighs/forearms/cheeks)
@@ -1565,7 +1504,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float _rgCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float _rgCollarD = vBindPos.y - _rgCollarY;
         float _rgCollarAA = max(0.0009, fwidth(_rgCollarD) * 1.15);
-        float _rgSkinM = smoothstep(-_rgCollarAA, _rgCollarAA, _rgCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        float _rgSkinM = smoothstep(-_rgCollarAA, _rgCollarAA, _rgCollarD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
         vec3 nFab = normalize(vWorldNormAO);
         vec3 vFab = normalize(cameraPosition - vWorldPosAO);
         vec3 keyDirF = normalize(vec3(2.5, 3.8, 3.1));
@@ -1638,7 +1577,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
         float _nCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
         float _nCollarD = vBindPos.y - _nCollarY;
         float _nCollarAA = max(0.0009, fwidth(_nCollarD) * 1.15);
-        float _nSkinM = smoothstep(-_nCollarAA, _nCollarAA, _nCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+        float _nSkinM = smoothstep(-_nCollarAA, _nCollarAA, _nCollarD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
         if (_nSkinM > 0.001) {
           vec3 nGeom = normalize(nonPerturbedNormal);
           vec3 dp1 = dFdx(-vViewPosition);
@@ -1669,7 +1608,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           float _shCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _shCollarD = vBindPos.y - _shCollarY;
           float _shCollarAA = max(0.0009, fwidth(_shCollarD) * 1.15);
-          float _shSkinM = smoothstep(-_shCollarAA, _shCollarAA, _shCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          float _shSkinM = smoothstep(-_shCollarAA, _shCollarAA, _shCollarD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
           #ifdef USE_SHEEN
             material.sheenColor = mix(material.sheenColor, vec3(0.1285, 0.0370, 0.0168), _shSkinM);
             material.sheenRoughness = mix(material.sheenRoughness, 0.72, _shSkinM);
@@ -1684,7 +1623,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           float _skCCY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _skCCD = vBindPos.y - _skCCY;
           float _skCCAA = max(0.0009, fwidth(_skCCD) * 1.15);
-          float _skInCol = (1.0 - smoothstep(-_skCCAA, _skCCAA, _skCCD)) * smoothstep(-0.028 - _skCCAA, -0.025 + _skCCAA, _skCCD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          float _skInCol = (1.0 - smoothstep(-_skCCAA, _skCCAA, _skCCD)) * smoothstep(-0.028 - _skCCAA, -0.025 + _skCCAA, _skCCD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
           #ifdef USE_CLEARCOAT
             material.clearcoat *= (1.0 - _skInCol);
           #endif
@@ -1702,7 +1641,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           float _iblCollarY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _iblCollarD = vBindPos.y - _iblCollarY;
           float _iblCollarAA = max(0.0009, fwidth(_iblCollarD) * 1.15);
-          float _iblSkinM = smoothstep(-_iblCollarAA, _iblCollarAA, _iblCollarD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          float _iblSkinM = smoothstep(-_iblCollarAA, _iblCollarAA, _iblCollarD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
           #if defined( RE_IndirectDiffuse )
             iblIrradiance *= mix(1.0, 0.75, _iblSkinM);
           #endif
@@ -1719,7 +1658,7 @@ vec3 glDualQuatTransform(vec4 qr, vec4 qd, vec3 v) {
           float _skIblY = 1.538 - 0.022 * clamp((vBindPos.z + 0.02) / 0.10, 0.0, 1.0);
           float _skIblD = vBindPos.y - _skIblY;
           float _skIblAA = max(0.0009, fwidth(_skIblD) * 1.15);
-          float _skInColIbl = (1.0 - smoothstep(-_skIblAA, _skIblAA, _skIblD)) * smoothstep(-0.028 - _skIblAA, -0.025 + _skIblAA, _skIblD) * (1.0 - smoothstep(0.122, 0.128, abs(vBindPos.x)));
+          float _skInColIbl = (1.0 - smoothstep(-_skIblAA, _skIblAA, _skIblD)) * smoothstep(-0.028 - _skIblAA, -0.025 + _skIblAA, _skIblD) * (1.0 - smoothstep(0.142, 0.150, abs(vBindPos.x)));
           #if defined( RE_IndirectDiffuse )
             iblIrradiance *= mix(1.0, 1.3333, _skInColIbl);
           #endif
@@ -1765,8 +1704,7 @@ export function createFighterRig(
   const selfB = [new THREE.Vector3(0, -10, 0), new THREE.Vector3(0, -10, 0)];
   const selfR = [0, 0];
 
-  const boneDqR = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 1));
-  const boneDqD = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector4(0, 0, 0, 0));
+  const boneRestPos = Array.from({ length: DQS_BONE_COUNT }, () => new THREE.Vector3());
 
   const sharedUniforms: UniformBag = {
     uKitMode: { value: kitModeToFloat(cfg.kitStyle) },
@@ -1785,8 +1723,7 @@ export function createFighterRig(
     uSelfA: { value: selfA },
     uSelfB: { value: selfB },
     uSelfR: { value: selfR },
-    uBoneDqR: { value: boneDqR },
-    uBoneDqD: { value: boneDqD },
+    uBoneRestPos: { value: boneRestPos },
   };
 
   const createdMaterials: Array<{ mat: THREE.MeshPhysicalMaterial; slot: MaterialSlotName }> = [];
@@ -1920,9 +1857,25 @@ export function createFighterRig(
   const bonesByName: Record<string, THREE.Object3D> = {};
   const axesHelpers: THREE.AxesHelper[] = [];
   let skeletonBones: THREE.Bone[] = [];
+  const surfaces: THREE.BufferGeometry[] = [];
+  function updateOffsets(pose?: SolvedPlayerPose) {
+    const data = pose && surfaceOffsets(pose);
+    surfaces.forEach((geometry, i) => {
+      const attr = geometry.getAttribute('jointOffset');
+      if (data) attr.array.set(data[i]);
+      else attr.array.fill(0);
+      attr.needsUpdate = true;
+    });
+  }
 
   group.traverse((obj) => {
     if (obj instanceof THREE.SkinnedMesh || obj instanceof THREE.Mesh) {
+      if (asset.isGlbAthlete && obj instanceof THREE.SkinnedMesh) {
+        obj.geometry = obj.geometry.clone();
+        const deltas = new Float32Array(obj.geometry.attributes.position.count * 3);
+        obj.geometry.setAttribute('jointOffset', new THREE.BufferAttribute(deltas, 3).setUsage(THREE.DynamicDrawUsage));
+        surfaces.push(obj.geometry);
+      }
       if (obj instanceof THREE.SkinnedMesh && skeletonBones.length === 0 && obj.skeleton?.bones?.length) {
         skeletonBones = obj.skeleton.bones;
       }
@@ -1947,37 +1900,15 @@ export function createFighterRig(
     }
   });
 
-  // Precompute rest-pose inverse quaternions & positions in exact JOINTS_0 order for zero-drift rigid DQS
-  const restQuatsInv = skeletonBones.map((b) => {
-    const seg = asset.meta.segments[b.name];
-    if (!seg) return new THREE.Quaternion();
-    const [x, y, z, w] = seg.restQuaternionXYZW;
-    return new THREE.Quaternion(x, y, z, w).normalize().invert();
-  });
-  const restPositions = skeletonBones.map((b) => {
-    const seg = asset.meta.segments[b.name];
-    return seg ? new THREE.Vector3(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]) : new THREE.Vector3();
-  });
-  const _dqQ = new THREE.Quaternion();
-  const _dqT = new THREE.Vector3();
-  const syncRigidDualQuats = () => {
-    const n = Math.min(DQS_BONE_COUNT, skeletonBones.length);
-    for (let i = 0; i < n; i++) {
-      const b = skeletonBones[i];
-      _dqQ.copy(b.quaternion).multiply(restQuatsInv[i]).normalize();
-      _dqT.copy(restPositions[i]).applyQuaternion(_dqQ);
-      const tx = b.position.x - _dqT.x;
-      const ty = b.position.y - _dqT.y;
-      const tz = b.position.z - _dqT.z;
-      boneDqR[i].set(_dqQ.x, _dqQ.y, _dqQ.z, _dqQ.w);
-      boneDqD[i].set(
-        0.5 * (tx * _dqQ.w + ty * _dqQ.z - tz * _dqQ.y),
-        0.5 * (ty * _dqQ.w + tz * _dqQ.x - tx * _dqQ.z),
-        0.5 * (tz * _dqQ.w + tx * _dqQ.y - ty * _dqQ.x),
-        0.5 * (-tx * _dqQ.x - ty * _dqQ.y - tz * _dqQ.z)
-      );
+  // Populate static rest-pose bone pivots in exact JOINTS_0 order so GPU DQS extracts
+  // scale-free rigid dual quaternions directly from each boneMatrix column anchored at its pivot.
+  const restPivotCount = Math.min(DQS_BONE_COUNT, skeletonBones.length);
+  for (let i = 0; i < restPivotCount; i++) {
+    const seg = asset.meta.segments[skeletonBones[i].name];
+    if (seg) {
+      boneRestPos[i].set(seg.restPosition[0], seg.restPosition[1], seg.restPosition[2]);
     }
-  };
+  }
 
   // Skip procedural nail plates on anatomical CC0 GLB hands/feet (they have sculpted digits/toes)
   const nailDetails = asset.isGlbAthlete
@@ -1987,6 +1918,7 @@ export function createFighterRig(
   return {
     group,
     applyPose(pose: SolvedPlayerPose) {
+      updateOffsets(pose);
       for (const [name, tf] of Object.entries(pose)) {
         const bone = bonesByName[name];
         if (!bone) continue;
@@ -1994,9 +1926,9 @@ export function createFighterRig(
         bone.quaternion.copy(tf.quaternion);
         bone.scale.copy(tf.scale);
       }
-      syncRigidDualQuats();
     },
     applyRestPose() {
+      updateOffsets();
       for (const [name, info] of Object.entries(asset.meta.segments)) {
         const bone = bonesByName[name];
         if (!bone) continue;
@@ -2009,7 +1941,6 @@ export function createFighterRig(
         );
         bone.scale.set(1, 1, 1);
       }
-      syncRigidDualQuats();
     },
     updateAoCapsules(selfPl: PlayerJoints | null, oppPl: PlayerJoints | null, s = 0.92) {
       if (!oppPl) {
@@ -2106,6 +2037,7 @@ export function createFighterRig(
     },
     dispose() {
       nailDetails.dispose();
+      for(const surface of surfaces)surface.dispose();
       for (const { mat } of createdMaterials) mat.dispose();
       for (const a of axesHelpers) {
         a.parent?.remove(a);

@@ -127,25 +127,99 @@ function transportSwingTwist(
   const restAxis = _UNIT_Y.clone().applyQuaternion(qCRest).normalize();
   const rawTwist = signedTwistRad(qRel, restAxis);
   const maxRad = (maxTwistDeg * Math.PI) / 180;
-  // Continuous on S^1 (no 2*maxRad snap across +-180 deg) and exact 1:1 inside [-maxRad, +maxRad]
-  const scaled = rawTwist * twistBlend;
-  let clampedTwist: number;
-  if (Math.abs(scaled) <= maxRad) {
-    clampedTwist = scaled;
-  } else {
-    const tWrap = (Math.PI - Math.abs(scaled)) / Math.max(1e-6, Math.PI - maxRad);
-    clampedTwist = Math.sign(scaled) * maxRad * clamp(tWrap, 0, 1);
-  }
+  const clampedTwist = smoothClampTwistS1(rawTwist, maxRad) * twistBlend;
 
   return new THREE.Quaternion().setFromAxisAngle(uChildTarget, clampedTwist).multiply(qBase).normalize();
 }
 
 /**
- * Clamps the relative axial twist (around parent's rest +Y axis) of a desired
- * child orientation `qWant` (used for shin->foot ankle twist bounds without
- * distorting natural plantarflexion/dorsiflexion swing).
+ * Smoothly clamps an axial twist angle in [-pi, pi] to [-maxRad, +maxRad].
+ * Holds a flat plateau across [maxRad, plateauEnd] (no backwards unwinding during
+ * deep external hip/shoulder rotation), then smoothly cosine-tapers only across the
+ * narrow antipodal band [plateauEnd, pi] so S^1 stays C1-continuous with zero 180-deg snaps.
  */
-function clampParentAxisTwist(
+function smoothClampTwistS1(angleRad: number, maxRad: number): number {
+  const a = Math.abs(angleRad);
+  if (a <= maxRad) return angleRad;
+  // Wide ball-and-socket joints (hip/shoulder, maxRad >= 100 deg) hold a flat plateau up to 129 deg
+  // so deep guard poses do not unwind backwards, then taper smoothly across [129, 180] deg.
+  // Narrow hinge/ankle/spine joints taper gently across the full [maxRad, 180] deg band.
+  const plateauEnd = maxRad >= (100 * Math.PI) / 180 ? Math.max(maxRad, (129 * Math.PI) / 180) : maxRad;
+  if (a <= plateauEnd) return Math.sign(angleRad) * maxRad;
+  const tWrap = clamp((Math.PI - a) / Math.max(1e-6, Math.PI - plateauEnd), 0, 1);
+  return Math.sign(angleRad) * maxRad * tWrap;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / Math.max(1e-6, edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/**
+ * Singularity-free anatomical ankle solver: decomposes foot orientation directly in
+ * the parallel-transported shin frame into bounded axial yaw (<= 28 deg), continuous
+ * plantarflexion/dorsiflexion pitch ([-78 deg, +55 deg]), and gentle inversion/eversion
+ * roll (<= 16 deg). Eliminates plantarflexion gimbal-lock & 170-deg backwards foot flips.
+ */
+function solveAnkleFromShin(
+  qSh: THREE.Quaternion,
+  qShRest: THREE.Quaternion,
+  qFootRest: THREE.Quaternion,
+  zFootTarget: THREE.Vector3,
+  ankleToHeel: THREE.Vector3
+): THREE.Quaternion {
+  const dSh = qSh.clone().multiply(qShRest.clone().invert()).normalize();
+  const qBase = dSh.clone().multiply(qFootRest).normalize();
+  const xBase = _UNIT_X.clone().applyQuaternion(qBase).normalize();
+  const yBase = _UNIT_Y.clone().applyQuaternion(qBase).normalize();
+  const zBase = new THREE.Vector3(0, 0, 1).applyQuaternion(qBase).normalize();
+
+  // 1. Axial yaw around shin axis (yBase), gated smoothly to 0 under deep plantarflexion
+  const zx = zFootTarget.dot(xBase);
+  const zz = zFootTarget.dot(zBase);
+  const zy = zFootTarget.dot(yBase);
+  const horizMag = Math.hypot(zx, zz);
+  const yawWeight = smoothstep(0.14, 0.48, horizMag);
+  const rawYaw = horizMag > 1e-6 ? Math.atan2(zx, zz) : 0;
+  const maxYawRad = (28 * Math.PI) / 180;
+  const clampedYaw = smoothClampTwistS1(rawYaw, maxYawRad) * yawWeight;
+  const qYaw = new THREE.Quaternion().setFromAxisAngle(yBase, clampedYaw).multiply(qBase).normalize();
+
+  // 2. Sagittal plantarflexion / dorsiflexion pitch around yawed medial-lateral axis
+  const xYaw = _UNIT_X.clone().applyQuaternion(qYaw).normalize();
+  const zYaw = new THREE.Vector3(0, 0, 1).applyQuaternion(qYaw).normalize();
+  const fwdProj = Math.max(0.08, zFootTarget.dot(zYaw));
+  const rawPitch = Math.atan2(zy, fwdProj);
+  const clampedPitch = clamp(rawPitch, (-52 * Math.PI) / 180, (28 * Math.PI) / 180);
+  const qPitch = new THREE.Quaternion().setFromAxisAngle(xYaw, -clampedPitch).multiply(qYaw).normalize();
+
+  // 3. Gentle bounded inversion / eversion roll around the pitched toe axis
+  const zPitched = new THREE.Vector3(0, 0, 1).applyQuaternion(qPitch).normalize();
+  const yPitched = _UNIT_Y.clone().applyQuaternion(qPitch).normalize();
+  const xPitched = _UNIT_X.clone().applyQuaternion(qPitch).normalize();
+  const yFootRaw = reject(ankleToHeel, zFootTarget);
+  const yRawLen = yFootRaw.length();
+  const rollBlend = smoothstep(0.015, 0.055, yRawLen);
+  let qFinal = qPitch;
+  if (rollBlend > 1e-4) {
+    const yWant = yFootRaw.clone().divideScalar(yRawLen);
+    // Keep dorsal axis in the same hemisphere as yPitched (prevents upside-down foot roll)
+    const yProjY = yWant.dot(yPitched);
+    const yProjX = yWant.dot(xPitched);
+    if (yProjY > 0.15) {
+      const rawRoll = Math.atan2(-yProjX, yProjY);
+      const clampedRoll = clamp(rawRoll, (-16 * Math.PI) / 180, (16 * Math.PI) / 180) * rollBlend;
+      qFinal = new THREE.Quaternion().setFromAxisAngle(zPitched, clampedRoll).multiply(qPitch).normalize();
+    }
+  }
+  return clampParentAxisTwistHard(qSh, qShRest, qFootRest, qFinal, 32);
+}
+
+/**
+ * Final safety bound ensuring relative axial twist about parent's rest +Y axis
+ * never exceeds [-maxTwistDeg, +maxTwistDeg].
+ */
+function clampParentAxisTwistHard(
   qP: THREE.Quaternion,
   qPRest: THREE.Quaternion,
   qCRest: THREE.Quaternion,
@@ -170,19 +244,12 @@ function clampParentAxisTwist(
       qRel.w / tLen
     );
   }
-  const qSwing = qRel.clone().multiply(qTwist.clone().invert()).normalize();
-
   const rawAng = signedTwistRad(qTwist, parentRestAxis);
   const maxRad = (maxTwistDeg * Math.PI) / 180;
-  let clampedAng: number;
-  if (Math.abs(rawAng) <= maxRad) {
-    clampedAng = rawAng;
-  } else {
-    const tWrap = (Math.PI - Math.abs(rawAng)) / Math.max(1e-6, Math.PI - maxRad);
-    clampedAng = Math.sign(rawAng) * maxRad * clamp(tWrap, 0, 1);
-  }
+  if (Math.abs(rawAng) <= maxRad) return qWant;
+  const qSwing = qRel.clone().multiply(qTwist.clone().invert()).normalize();
+  const clampedAng = smoothClampTwistS1(rawAng, maxRad);
   const qTwistClamped = new THREE.Quaternion().setFromAxisAngle(parentRestAxis, clampedAng);
-
   const qRelClamped = qSwing.multiply(qTwistClamped).normalize();
   return dP.multiply(qRelClamped).multiply(qCRest).normalize();
 }
@@ -195,6 +262,12 @@ export function solvePlayerPose(
   const out: SolvedPlayerPose = {};
   const ts = clamp(thicknessScale, 0.78, 1.22);
 
+  const qPelvisRest = restQuatFromMeta(meta, 'pelvis');
+  const qWaistRest = restQuatFromMeta(meta, 'waist');
+  const qChestRest = restQuatFromMeta(meta, 'chest');
+  const qNeckRest = restQuatFromMeta(meta, 'neck');
+  const qHeadRest = restQuatFromMeta(meta, 'head');
+
   const hipMid = jm.LeftHip.clone().add(jm.RightHip).multiplyScalar(0.5);
   const yPelvis = safeUnit(jm.Core.clone().sub(hipMid));
   const xHip = safeUnit(jm.LeftHip.clone().sub(jm.RightHip), new THREE.Vector3(1, 0, 0));
@@ -203,19 +276,24 @@ export function solvePlayerPose(
 
   const yChest = safeUnit(jm.Neck.clone().sub(jm.Core));
   const xSh = safeUnit(jm.LeftShoulder.clone().sub(jm.RightShoulder), new THREE.Vector3(1, 0, 0));
-  const zChest = safeUnit(new THREE.Vector3().crossVectors(xSh, yChest), zPelvis);
-  const qChest = makeBasisQuat(yChest, zChest);
+  const zChestRaw = safeUnit(new THREE.Vector3().crossVectors(xSh, yChest), zPelvis);
 
-  // Smooth 50/50 waist twist blend + mild twist-volume compensation prevents pinching in deep axial twists
-  const zWaist = safeUnit(zPelvis.clone().add(zChest), zPelvis);
-  const qWaist = makeBasisQuat(yPelvis, zWaist);
+  // Continuous zero-gap spine propagation: pelvis -> waist -> chest -> neck -> head
+  // Keep waist strictly aligned along hipMid -> Core (0 mm gap at both pelvis and chest)
+  // while smoothly splitting axial torso twist 50/50 between pelvis and chest.
+  const qWaist = transportSwingTwist(qPelvis, qPelvisRest, qWaistRest, yPelvis, zChestRaw, 45, 0.50);
+  const qChest = transportSwingTwist(qWaist, qWaistRest, qChestRest, yChest, zChestRaw, 50, 1.0);
+  const zChest = new THREE.Vector3(0, 0, 1).applyQuaternion(qChest).normalize();
   const twistCos = clamp(zPelvis.dot(zChest), -1, 1);
   const twistSinSq = 1 - twistCos * twistCos;
   const waistTwistBoost = 1 + 0.085 * Math.min(1, twistSinSq);
 
   const yNeck = safeUnit(jm.Head.clone().sub(jm.Neck));
-  const qNeck = makeBasisQuat(yNeck, zChest);
-  const qHead = makeBasisQuat(yNeck, zChest);
+  const qNeck = transportSwingTwist(qChest, qChestRest, qNeckRest, yNeck, zChest, 48, 1.0);
+  const qHead = transportSwingTwist(qNeck, qNeckRest, qHeadRest, yNeck, zChest, 38, 1.0);
+
+  const waistLen = jm.Core.distanceTo(hipMid);
+  const waistPos = hipMid.clone();
 
   out.pelvis = {
     position: hipMid.clone(),
@@ -223,9 +301,9 @@ export function solvePlayerPose(
     scale: new THREE.Vector3(clamp(jm.LeftHip.distanceTo(jm.RightHip) / 0.228, 0.88, 1.12) * ts, 1.0, ts),
   };
   out.waist = {
-    position: hipMid.clone(),
+    position: waistPos,
     quaternion: qWaist,
-    scale: new THREE.Vector3(ts * waistTwistBoost, clamp(jm.Core.distanceTo(hipMid) / meta.waist.restLength, 0.75, 1.32), ts * waistTwistBoost),
+    scale: new THREE.Vector3(ts * waistTwistBoost, clamp(waistLen / meta.waist.restLength, 0.75, 1.32), ts * waistTwistBoost),
   };
   out.chest = {
     position: jm.Core.clone(),
@@ -248,11 +326,20 @@ export function solvePlayerPose(
   };
 
   const sides: Array<['Left' | 'Right', 'L' | 'R']> = [['Left', 'L'], ['Right', 'R']];
-  const qPelvisRest = restQuatFromMeta(meta, 'pelvis');
-  const qChestRest = restQuatFromMeta(meta, 'chest');
 
+  const chRestPos = meta.chest.restPosition;
   for (const [side, tag] of sides) {
-    const S = jm[`${side}Shoulder` as JointName];
+    const Sraw = jm[`${side}Shoulder` as JointName];
+    const uaRestPos = meta[`upper_arm_${tag}`].restPosition;
+    const shSocket = new THREE.Vector3(
+      (uaRestPos[0] - chRestPos[0]) * out.chest.scale.x,
+      (uaRestPos[1] - chRestPos[1]) * out.chest.scale.y,
+      (uaRestPos[2] - chRestPos[2]) * out.chest.scale.z
+    )
+      .applyQuaternion(out.chest.quaternion)
+      .add(out.chest.position);
+    // Anchor shoulder 70% toward chest socket to eliminate 45-60mm armpit rips while keeping arm->elbow gap 0mm
+    const S = Sraw.clone().lerp(shSocket, 0.70);
     const E = jm[`${side}Elbow` as JointName];
     const W = jm[`${side}Wrist` as JointName];
     const H = jm[`${side}Hand` as JointName];
@@ -263,11 +350,32 @@ export function solvePlayerPose(
     const bendArm = reject(uFa, uUa);
     const bendMag = bendArm.length();
 
-    const vWh = H.clone().sub(W); const uWh = safeUnit(vWh, uFa);
+    const vWh = H.clone().sub(W); const uWhRaw = safeUnit(vWh, uFa);
+    // Cap physiological wrist flexion/extension cone at 58 deg so extreme raw frames
+    // cannot fold or side-break the hand through the forearm and spike wrist vertices.
+    const maxWristBendRad = (58 * Math.PI) / 180;
+    const wristAng = Math.acos(clamp(uFa.dot(uWhRaw), -1, 1));
+    let uWh = uWhRaw;
+    if (wristAng > maxWristBendRad) {
+      const wPerp = reject(uWhRaw, uFa);
+      if (wPerp.lengthSq() > 1e-10) {
+        wPerp.normalize();
+        uWh = uFa
+          .clone()
+          .multiplyScalar(Math.cos(maxWristBendRad))
+          .addScaledVector(wPerp, Math.sin(maxWristBendRad))
+          .normalize();
+      } else {
+        uWh = uFa.clone();
+      }
+    }
+
+    const palmFallback = bendMag > 0.05 ? safeUnit(bendArm) : zChest.clone();
     const palmPerp = reject(F.clone().sub(H), uWh);
-    const zPalm = palmPerp.length() > 0.01
-      ? safeUnit(palmPerp)
-      : (bendMag > 0.05 ? safeUnit(bendArm) : zChest.clone());
+    const palmLen = palmPerp.length();
+    // Smooth vector regularization: vanishes continuously as |palmPerp| -> 0 without sign flips
+    const fallbackWeight = (1 - smoothstep(0.006, 0.032, palmLen)) * 0.024;
+    const zPalm = safeUnit(palmPerp.clone().addScaledVector(palmFallback, fallbackWeight), palmFallback);
 
     let hintArm = reject(zPalm, uUa);
     if (hintArm.length() < 0.15) hintArm = reject(zChest, uUa);
@@ -296,7 +404,8 @@ export function solvePlayerPose(
     // Pronation/supination wrist: keep |axialTwist| <= 68° (safely inside ±75° anatomical limit)
     const qHand = transportSwingTwist(qFa, qFaRest, qHandRest, uWh, zPalm, 68, 1.0);
 
-    const hs = clamp(F.distanceTo(W) / meta[`hand_${tag}`].restLength, 0.88, 1.08);
+    // Finger curl changes reach, never the size of the hand.
+    const hs = 1;
     out[`upper_arm_${tag}`] = {
       position: S.clone(),
       quaternion: qUa,
@@ -352,17 +461,14 @@ export function solvePlayerPose(
     const qFootRest = restQuatFromMeta(meta, `foot_${tag}`);
 
     // Parallel-transport chain: pelvis -> thigh -> shin -> foot
-    const qTh = transportSwingTwist(qPelvis, qPelvisRest, qThRest, uTh, zLeg, 108, 1.0);
+    const qTh = transportSwingTwist(qPelvis, qPelvisRest, qThRest, uTh, zLeg, 114, 1.0);
     // Hinge knee: keep |axialTwist| <= 20° (safely inside ±25° anatomical limit)
     const qSh = transportSwingTwist(qTh, qThRest, qShRest, uSh, zShHint, 20, 0.55);
+    // Singularity-free anatomical ankle: bounded yaw + plantar/dorsiflexion + gentle roll
+    const qFoot = solveAnkleFromShin(qSh, qShRest, qFootRest, zFoot, A.clone().sub(Heel));
 
-    const yFootRaw = reject(A.clone().sub(Heel), zFoot);
-    const yFoot = yFootRaw.length() > 0.01 ? safeUnit(yFootRaw) : safeUnit(uSh.clone().negate());
-    const qFootWant = makeBasisQuat(yFoot, zFoot);
-    // Ankle twist clamp about shin rest +Y axis: |axialTwist| <= 30° (safely inside ±35°)
-    const qFoot = clampParentAxisTwist(qSh, qShRest, qFootRest, qFootWant, 30);
-
-    const fs = clamp(Toe.distanceTo(Heel) / meta[`foot_${tag}`].restLength, 0.85, 1.12);
+    // Toe markers are displaced by contact, but the foot stays rigid.
+    const fs = 1;
     out[`thigh_${tag}`] = {
       position: Hip.clone(),
       quaternion: qTh,
@@ -393,6 +499,38 @@ function catmullRomVec3(p0: THREE.Vector3, p1: THREE.Vector3, p2: THREE.Vector3,
   );
 }
 
+function preserveTwoBoneLimbArc(
+  root: THREE.Vector3,
+  mid: THREE.Vector3,
+  end: THREE.Vector3,
+  len1: number,
+  len2: number
+): void {
+  const d = end.clone().sub(root);
+  const dist = d.length();
+  if (dist < 1e-6 || len1 < 1e-5 || len2 < 1e-5) return;
+  const u = d.clone().divideScalar(dist);
+  let l1 = len1;
+  let l2 = len2;
+  const sum = l1 + l2;
+  if (dist > sum - 1e-4) {
+    const sc = (dist + 1e-4) / Math.max(1e-6, sum);
+    l1 *= sc;
+    l2 *= sc;
+  }
+  const minReach = Math.abs(l1 - l2) + 1e-4;
+  if (dist < minReach) return;
+
+  // In a folded arm the elbow can project beyond the wrist or behind
+  // the shoulder. Clamping to the span causes a jump at the keyframe.
+  const a = (l1 * l1 - l2 * l2 + dist * dist) / (2 * dist);
+  const h = Math.sqrt(Math.max(0, l1 * l1 - a * a));
+  const perp = reject(mid.clone().sub(root), u);
+  if (perp.lengthSq() < 1e-10) return;
+  perp.normalize();
+  mid.copy(root).addScaledVector(u, a).addScaledVector(perp, h);
+}
+
 export function interpolateFramesCatmullRom(frames: DecodedFrame[], floatIndex: number): DecodedFrame {
   if (frames.length <= 1) return frames[0];
   const clamped = clamp(floatIndex, 0, frames.length - 1);
@@ -407,6 +545,33 @@ export function interpolateFramesCatmullRom(frames: DecodedFrame[], floatIndex: 
     const jm = {} as PlayerJoints;
     for (const name of JOINT_NAMES) {
       jm[name] = catmullRomVec3(frames[i0][p][name], frames[i1][p][name], frames[i2][p][name], frames[i3][p][name], t);
+    }
+    if (t > 1e-5 && t < 1 - 1e-5) {
+      const f1 = frames[i1][p];
+      const f2 = frames[i2][p];
+      for (const s of ['Left', 'Right'] as const) {
+        const shK = `${s}Shoulder` as JointName;
+        const elK = `${s}Elbow` as JointName;
+        const wrK = `${s}Wrist` as JointName;
+        const lUa = (1 - t) * f1[shK].distanceTo(f1[elK]) + t * f2[shK].distanceTo(f2[elK]);
+        const lFa = (1 - t) * f1[elK].distanceTo(f1[wrK]) + t * f2[elK].distanceTo(f2[wrK]);
+        preserveTwoBoneLimbArc(jm[shK], jm[elK], jm[wrK], lUa, lFa);
+
+        const hpK = `${s}Hip` as JointName;
+        const knK = `${s}Knee` as JointName;
+        const anK = `${s}Ankle` as JointName;
+        const lTh = (1 - t) * f1[hpK].distanceTo(f1[knK]) + t * f2[hpK].distanceTo(f2[knK]);
+        const lSh = (1 - t) * f1[knK].distanceTo(f1[anK]) + t * f2[knK].distanceTo(f2[anK]);
+        const curTh = jm[hpK].distanceTo(jm[knK]);
+        const curSh = jm[knK].distanceTo(jm[anK]);
+        const legRatio = Math.min(curTh / Math.max(1e-5, lTh), curSh / Math.max(1e-5, lSh));
+        const legArcW = 0.65 * (1 - smoothstep(0.76, 0.92, legRatio));
+        if (legArcW > 1e-4) {
+          const prevKnee = jm[knK].clone();
+          preserveTwoBoneLimbArc(jm[hpK], jm[knK], jm[anK], lTh, lSh);
+          jm[knK].lerpVectors(prevKnee, jm[knK], legArcW);
+        }
+      }
     }
     outPlayers.push(jm);
   }

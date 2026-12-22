@@ -1,10 +1,10 @@
+import { sampleAthletes } from '../grapple3d/athletePlayback';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { CAMERA_GUARD_CONFIG } from '../grapple3d/cameraGuard';
-import { resolveFrameCollisions } from '../grapple3d/collisionSolver';
 import { Grapple3DConfig } from '../grapple3d/config';
-import { DecodedFrame, decodeFrameString, GrappleClip, mirrorFrame } from '../grapple3d/decoder';
-import { computeFrameCentroid, interpolateFramesCatmullRom, solvePlayerPose } from '../grapple3d/poseSolver';
+import { DecodedFrame, decodeFrameString, GrappleClip } from '../grapple3d/decoder';
+import { computeFrameCentroid } from '../grapple3d/poseSolver';
 import { createFighterRig, FighterRigInstance, LoadedGrapplerAsset, setupStudioLighting, StudioRig } from '../grapple3d/sceneCore';
 
 interface Props {
@@ -119,7 +119,11 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
     rig1.setDebugAxes(debugAxes);
 
     const byId = new Map<string, DecodedFrame[]>();
-    for (const c of clips) byId.set(c.id, c.frames.map(decodeFrameString));
+    for (const c of clips) {
+      if (!QA_PANELS.some(panel => panel.clipId === c.id) && c !== clips[0]) continue;
+      const raw = c.frames.map(decodeFrameString);
+      byId.set(c.id, raw);
+    }
     const getFrames = (id: string) => byId.get(id) ?? byId.get(clips[0]?.id ?? '') ?? [];
 
     QA_PANELS.forEach((p, idx) => {
@@ -142,11 +146,11 @@ export const QaContactSheet: React.FC<Props> = ({ asset, clips, config }) => {
         rig1.group.visible = true;
         const frames = getFrames(p.clipId ?? '');
         if (frames.length > 0) {
-          let live = interpolateFramesCatmullRom(frames, p.frame ?? 0);
-          if (config.antiClip) live = resolveFrameCollisions(live, config.limbThicknessScale, 9);
-          if (p.mirror) live = mirrorFrame(live);
-          rig0.applyPose(solvePlayerPose(live[0], asset.meta.segments, config.limbThicknessScale));
-          rig1.applyPose(solvePlayerPose(live[1], asset.meta.segments, config.limbThicknessScale));
+          const { frame: live, poses } = sampleAthletes(
+            frames, p.frame ?? 0, asset, config.limbThicknessScale, config.antiClip, !!p.mirror
+          );
+          rig0.applyPose(poses[0]);
+          rig1.applyPose(poses[1]);
           rig0.updateAoCapsules(live[0], live[1], config.limbThicknessScale);
           rig1.updateAoCapsules(live[1], live[0], config.limbThicknessScale);
           const cent = computeFrameCentroid(live);
