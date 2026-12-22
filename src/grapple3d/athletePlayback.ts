@@ -29,7 +29,7 @@ export function sampleAthletes(
     : interpolateFramesCatmullRom(input, time);
   if (!fit && antiClip && frames.length > 1) frame = resolveFrameCollisions(frame, scale, 4);
   if (mirror) frame = mirrorFrame(frame);
-  const poses = frame.map((p) => solvePlayerPose(p, asset.meta.segments, scale));
+  const poses = frame.map((p) => solvePlayerPose(p, asset.meta.segments, scale, { limitAnkleForContact: true }));
   if (fit) {
     const min = supportHeight(asset.templateRoot, asset.meta, poses);
     if (Number.isFinite(min)) {

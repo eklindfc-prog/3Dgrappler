@@ -280,7 +280,7 @@ function fitContact(frame: DecodedFrame, meta: Meta, scale: number, passes = 32,
   );
   for (let pass = 0; pass < passes; pass++) {
     if (source && pass < passes - 6) preserveGrips(frame, source, Math.min(1, (passes - pass - 6) / 6));
-    const poses = frame.map((p) => solvePlayerPose(p, meta, scale));
+    const poses = frame.map((p) => solvePlayerPose(p, meta, scale, { limitAnkleForContact: true }));
     const [left, right] = poses.map(volumes);
     for (const o of offsets) for (const k of JOINT_NAMES) o[k].set(0, 0, 0);
     for (const [j, body] of [left, right].entries()) {
@@ -359,7 +359,7 @@ export function sampleContact(frames: DecodedFrame[], time: number, meta: Meta, 
   return a;
 }
 function correctArc(frame: DecodedFrame, end: DecodedFrame, t: number, meta: Meta, scale: number) {
-  const poses = frame.map((p) => solvePlayerPose(p, meta, scale));
+  const poses = frame.map((p) => solvePlayerPose(p, meta, scale, { limitAnkleForContact: true }));
   const strength = 4 * t * (1 - t);
   const [p, q] = frame;
   for (const s of ['Left', 'Right'] as const) {
@@ -480,7 +480,7 @@ function solveContact(frames: DecodedFrame[], time: number, meta: Meta, scale: n
     }
   });
   for (const player of out)
-    for (let n = 0; n < 3; n++) constrainLengths(player, solvePlayerPose(player, meta, scale), meta);
+    for (let n = 0; n < 3; n++) constrainLengths(player, solvePlayerPose(player, meta, scale, { limitAnkleForContact: true }), meta);
   steerWrists(out, meta, scale);
   separateSweeps(out, meta, scale);
   return out;
@@ -489,7 +489,7 @@ function solveContact(frames: DecodedFrame[], time: number, meta: Meta, scale: n
 // Route the wrists around each other when a grip changes sides. A
 // wrist-only repulsion can flip its normal at the instant palms cross.
 function steerWrists(frame: DecodedFrame, meta: Meta, scale: number) {
-  const poses = frame.map((p) => solvePlayerPose(p, meta, scale));
+  const poses = frame.map((p) => solvePlayerPose(p, meta, scale, { limitAnkleForContact: true }));
   const sides = ['Left', 'Right'] as const;
   const palm = (i: number, j: number) => {
     const hand = poses[i][j ? 'hand_R' : 'hand_L'];
@@ -531,7 +531,7 @@ function steerWrists(frame: DecodedFrame, meta: Meta, scale: number) {
 // Bring the two halves of the grip together by rotating around the
 // shoulders. Rotating the entire chain preserves elbow angle and reach.
 function closeReach(frame: DecodedFrame, source: DecodedFrame, meta: Meta, scale: number) {
-  const poses = frame.map((p) => solvePlayerPose(p, meta, scale));
+  const poses = frame.map((p) => solvePlayerPose(p, meta, scale, { limitAnkleForContact: true }));
   const palms = poses.map((p) =>
     ['L', 'R'].map((tag) => {
       const hand = p['hand_' + tag];
@@ -592,7 +592,7 @@ function closeReach(frame: DecodedFrame, source: DecodedFrame, meta: Meta, scale
 // Swept elbows can cut inside a curved path between two contact samples.
 // Project the mid-arc clearance smoothly, sharing the motion over the chain.
 function separateSweeps(frame: DecodedFrame, meta: Meta, scale: number) {
-  const pair = frame.map((p) => volumes(solvePlayerPose(p, meta, scale)));
+  const pair = frame.map((p) => volumes(solvePlayerPose(p, meta, scale, { limitAnkleForContact: true })));
   const normal = new Vector3();
   for (const i of [0, 1] as const) {
     const p = frame[i],

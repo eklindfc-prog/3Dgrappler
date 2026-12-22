@@ -12,10 +12,16 @@ export interface SmoothNormalOptions {
   epsilon?: number;
   /** Minimum dot product with original vertex normal to preserve intentional extreme creases. */
   creaseCosThreshold?: number;
-  /** Number of gentle Laplacian normal smoothing passes on shoulder/deltoid/neck curvature. */
+  /** Number of gentle Laplacian normal smoothing passes on high-flexion anatomical curvature. */
   relaxIterations?: number;
   /** Per-iteration relaxation blend factor (0..1). */
   relaxAlpha?: number;
+}
+
+export interface PreparedGeometryResult {
+  normals: Float32Array[];
+  /** Per-primitive RGB vertex cavity AO arrays (length = vertexCount * 3, values in [0..1]). */
+  cavityColors: Float32Array[];
 }
 
 const DEFAULT_EPSILON = 1e-5;
@@ -29,29 +35,47 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
 }
 
 /**
- * Returns a smooth [0..1] weight targeting the deltoid, shoulder, upper-arm,
- * and collar/neck transition region where low-poly faceting is most visible in
- * close-ups, while leaving facial anatomy and fingers untouched.
+ * Returns a smooth [0..1] weight targeting high-deformation joint curvature zones
+ * (shoulders/deltoids/collar-neck, elbows, hips/glutes, knees) while keeping
+ * sculpted facial anatomy, ears, fingers, and toes completely untouched.
  */
-function shoulderNeckRelaxWeight(x: number, y: number, slotName: string): number {
-  if (slotName === 'mat_head') return 0;
-  // Smooth vertical band covering upper arm (y ~ 1.24) through deltoids/shoulders/collar to lower neck (y ~ 1.62)
-  const bandY = smoothstep(1.23, 1.31, y) * (1 - smoothstep(1.57, 1.63, y));
-  if (bandY <= 0.001) return 0;
-  // Full strength across lateral deltoids & upper shoulders, smooth fade toward center chest/neck
-  const shoulderBoost = 0.78 + 0.22 * smoothstep(0.06, 0.15, Math.abs(x));
-  return bandY * shoulderBoost;
+function jointRelaxWeight(x: number, y: number, slotName: string): number {
+  if (slotName === 'mat_head' || slotName === 'mat_palm' || slotName === 'mat_sole') return 0;
+  const ax = Math.abs(x);
+  // Protect sculpted hands/fingers and feet/toes
+  if ((ax > 0.37 && y < 1.01) || y < 0.13) return 0;
+
+  // 1. Deltoids, shoulders, upper-arm & collar-neck transition (y ~ 1.23..1.63)
+  const shoulderY = smoothstep(1.23, 1.31, y) * (1 - smoothstep(1.57, 1.63, y));
+  const shoulderW = shoulderY > 0.001 ? shoulderY * (0.78 + 0.22 * smoothstep(0.06, 0.15, ax)) : 0;
+
+  // 2. Elbow flexion zone (y ~ 1.13..1.28, lateral arms)
+  const elbowY = smoothstep(1.13, 1.18, y) * (1 - smoothstep(1.24, 1.29, y));
+  const elbowX = smoothstep(0.21, 0.27, ax) * (1 - smoothstep(0.35, 0.40, ax));
+  const elbowW = elbowY * elbowX * 0.52;
+
+  // 3. Hip / glute / upper-thigh transition (y ~ 0.74..1.02)
+  const hipY = smoothstep(0.74, 0.81, y) * (1 - smoothstep(0.96, 1.03, y));
+  const hipX = 1 - smoothstep(0.20, 0.24, ax);
+  const hipW = hipY * hipX * 0.44;
+
+  // 4. Knee flexion zone (y ~ 0.42..0.57)
+  const kneeY = smoothstep(0.42, 0.47, y) * (1 - smoothstep(0.52, 0.57, y));
+  const kneeX = 1 - smoothstep(0.20, 0.24, ax);
+  const kneeW = kneeY * kneeX * 0.54;
+
+  return Math.max(shoulderW, elbowW, hipW, kneeW);
 }
 
 /**
- * Computes position-welded, face-area-weighted smooth vertex normals across
- * multiple mesh primitives (welding across UV & material seams within epsilon)
+ * Computes both position-welded smooth vertex normals AND X-symmetric geometric
+ * cavity ambient occlusion (RGB vertex colors) across all athlete mesh primitives
  * without altering topology, vertex count, positions, UVs, or skinning weights.
  */
-export function computeWeldedSmoothNormals(
+export function computeWeldedNormalsAndCavityAo(
   primitives: NormalPrimitiveInput[],
   options: SmoothNormalOptions = {}
-): Float32Array[] {
+): PreparedGeometryResult {
   const eps = options.epsilon ?? DEFAULT_EPSILON;
   const epsSq = eps * eps;
   const cellSize = Math.max(eps * 2, 1e-5);
@@ -116,11 +140,8 @@ export function computeWeldedSmoothNormals(
   const groupNormal = new Float32Array(groupCount * 3);
   const groupWeight = new Float32Array(groupCount);
   const adj: Set<number>[] = Array.from({ length: groupCount }, () => new Set<number>());
-
-  // Also record per-vertex crease-filtered face accumulation so intentional sharp creases stay crisp
   const outNormals: Float32Array[] = primitives.map((p) => new Float32Array(p.normals.length));
 
-  // Track which vertices belong to each welded group (for optional crease check)
   const groupVerts: Array<Array<{ pi: number; vi: number }>> = Array.from({ length: groupCount }, () => []);
   for (let pi = 0; pi < primitives.length; pi++) {
     const map = vertToGroup[pi];
@@ -137,7 +158,6 @@ export function computeWeldedSmoothNormals(
 
     const abx = bx - ax, aby = by - ay, abz = bz - az;
     const acx = cx - ax, acy = cy - ay, acz = cz - az;
-    // Unnormalized cross product: magnitude = 2 * triangle area (area-weighted normal)
     const fx = aby * acz - abz * acy;
     const fy = abz * acx - abx * acz;
     const fz = abx * acy - aby * acx;
@@ -168,7 +188,6 @@ export function computeWeldedSmoothNormals(
       groupNormal[g * 3 + 1] += fy;
       groupNormal[g * 3 + 2] += fz;
 
-      // Accumulate into every welded vertex that is not separated by an intentional hard crease
       const members = groupVerts[g];
       for (let m = 0; m < members.length; m++) {
         const { pi: mpi, vi: mvi } = members[m];
@@ -199,7 +218,7 @@ export function computeWeldedSmoothNormals(
     }
   }
 
-  // Normalize welded group normals and compute per-group shoulder/deltoid/neck relaxation weight
+  // Normalize welded group normals and compute per-group joint relaxation weight
   for (let g = 0; g < groupCount; g++) {
     const nx = groupNormal[g * 3], ny = groupNormal[g * 3 + 1], nz = groupNormal[g * 3 + 2];
     const len = Math.hypot(nx, ny, nz);
@@ -215,13 +234,16 @@ export function computeWeldedSmoothNormals(
     let minW = 1;
     for (let m = 0; m < members.length; m++) {
       const slot = primitives[members[m].pi].slotName;
-      const w = shoulderNeckRelaxWeight(groupPos[g * 3], groupPos[g * 3 + 1], slot);
+      const w = jointRelaxWeight(groupPos[g * 3], groupPos[g * 3 + 1], slot);
       if (w < minW) minW = w;
     }
     groupWeight[g] = minW;
   }
 
-  // 3. Gentle curvature-preserving Laplacian normal relaxation on shoulder/deltoid/upper-arm/collar-neck
+  // Snapshot unrelaxed welded normals for true geometric concavity/cavity AO measurement
+  const geomNormal = new Float32Array(groupNormal);
+
+  // 3. Gentle curvature-preserving Laplacian normal relaxation on shoulder/elbow/hip/knee bands
   if (relaxIters > 0 && relaxAlpha > 0) {
     let curr = new Float32Array(groupNormal);
     let next = new Float32Array(groupNormal.length);
@@ -237,7 +259,6 @@ export function computeWeldedSmoothNormals(
         let sx = 0, sy = 0, sz = 0, count = 0;
         for (const nb of neighbors) {
           const nx = curr[nb * 3], ny = curr[nb * 3 + 1], nz = curr[nb * 3 + 2];
-          // Smooth across curved deltoid/shoulder bends while still skipping true sharp creases
           if (cx * nx + cy * ny + cz * nz >= 0.25) {
             sx += nx;
             sy += ny;
@@ -266,7 +287,7 @@ export function computeWeldedSmoothNormals(
     groupNormal.set(curr);
   }
 
-  // 4. Write final normalized smooth normals back per vertex (blending relaxed curvature in shoulder/neck zone)
+  // 4. Write final normalized smooth normals back per vertex
   for (let pi = 0; pi < primitives.length; pi++) {
     const out = outNormals[pi];
     const orig = primitives[pi].normals;
@@ -288,7 +309,6 @@ export function computeWeldedSmoothNormals(
       const g = map[vi];
       const w = groupWeight[g];
       if (w > 0.001) {
-        // Blend crease-safe welded normal toward smoothly relaxed deltoid/shoulder/neck normal
         const gx = groupNormal[g * 3], gy = groupNormal[g * 3 + 1], gz = groupNormal[g * 3 + 2];
         if (nx * gx + ny * gy + nz * gz >= creaseCos) {
           nx = nx * (1 - w) + gx * w;
@@ -307,12 +327,156 @@ export function computeWeldedSmoothNormals(
     }
   }
 
-  return outNormals;
+  // 5. Compute X-symmetric geometric cavity ambient occlusion from 1-ring surface concavity
+  //    (ear concha, nostrils, orbitals, lip crease, finger webs, toe crevices, armpits, knee creases)
+  const rawCavity = new Float32Array(groupCount);
+  for (let g = 0; g < groupCount; g++) {
+    const neighbors = adj[g];
+    if (neighbors.size === 0) continue;
+    const px = groupPos[g * 3], py = groupPos[g * 3 + 1], pz = groupPos[g * 3 + 2];
+    const nx = geomNormal[g * 3], ny = geomNormal[g * 3 + 1], nz = geomNormal[g * 3 + 2];
+
+    let concSum = 0;
+    let maxConc = 0;
+    let count = 0;
+    for (const nb of neighbors) {
+      const dx = groupPos[nb * 3] - px;
+      const dy = groupPos[nb * 3 + 1] - py;
+      const dz = groupPos[nb * 3 + 2] - pz;
+      const dLen = Math.hypot(dx, dy, dz);
+      if (dLen <= 1e-7) continue;
+      // Positive projection onto outward normal => neighbor sits in front of tangent plane => concave cavity
+      const proj = (dx * nx + dy * ny + dz * nz) / dLen;
+      if (proj > 0.025) {
+        concSum += proj;
+        if (proj > maxConc) maxConc = proj;
+      }
+      count++;
+    }
+    if (count > 0) {
+      const meanConc = concSum / count;
+      rawCavity[g] = Math.min(1, meanConc * 1.45 + maxConc * 0.45);
+    }
+  }
+
+  // Two gentle diffusion passes for organic cavity penumbra (zero harsh faceted triangles)
+  let cavA = rawCavity;
+  let cavB = new Float32Array(groupCount);
+  for (let pass = 0; pass < 2; pass++) {
+    for (let g = 0; g < groupCount; g++) {
+      const neighbors = adj[g];
+      if (neighbors.size === 0) {
+        cavB[g] = cavA[g];
+        continue;
+      }
+      let s = 0;
+      for (const nb of neighbors) s += cavA[nb];
+      cavB[g] = cavA[g] * 0.58 + (s / neighbors.size) * 0.42;
+    }
+    const tmp = cavA;
+    cavA = cavB;
+    cavB = tmp;
+  }
+
+  // Enforce exact X-symmetry on cavity AO via spatial hash mirror lookup
+  const symCell = 0.004;
+  const invSym = 1 / symCell;
+  const symBuckets = new Map<string, number[]>();
+  for (let g = 0; g < groupCount; g++) {
+    const gx = groupPos[g * 3];
+    if (gx >= -0.0015) continue;
+    const key = `${Math.floor(gx * invSym)},${Math.floor(groupPos[g * 3 + 1] * invSym)},${Math.floor(groupPos[g * 3 + 2] * invSym)}`;
+    let list = symBuckets.get(key);
+    if (!list) {
+      list = [];
+      symBuckets.set(key, list);
+    }
+    list.push(g);
+  }
+  for (let g = 0; g < groupCount; g++) {
+    const gx = groupPos[g * 3];
+    if (gx <= 0.0015) continue;
+    const mx = -gx;
+    const gy = groupPos[g * 3 + 1];
+    const gz = groupPos[g * 3 + 2];
+    const cx = Math.floor(mx * invSym);
+    const cy = Math.floor(gy * invSym);
+    const cz = Math.floor(gz * invSym);
+    let bestG = -1;
+    let bestD2 = 0.0035 * 0.0035;
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dz = -1; dz <= 1; dz++) {
+          const list = symBuckets.get(`${cx + dx},${cy + dy},${cz + dz}`);
+          if (!list) continue;
+          for (let i = 0; i < list.length; i++) {
+            const rg = list[i];
+            const ddx = groupPos[rg * 3] - mx;
+            const ddy = groupPos[rg * 3 + 1] - gy;
+            const ddz = groupPos[rg * 3 + 2] - gz;
+            const d2 = ddx * ddx + ddy * ddy + ddz * ddz;
+            if (d2 < bestD2) {
+              bestD2 = d2;
+              bestG = rg;
+            }
+          }
+        }
+      }
+    }
+    if (bestG >= 0) {
+      const avg = 0.5 * (cavA[g] + cavA[bestG]);
+      cavA[g] = avg;
+      cavA[bestG] = avg;
+    }
+  }
+
+  // Write per-primitive RGB cavity AO colors (warm dermal bounce inside skin crevices, neutral on apparel)
+  const cavityColors: Float32Array[] = primitives.map((p) => new Float32Array(p.positions.length));
+  for (let pi = 0; pi < primitives.length; pi++) {
+    const slot = primitives[pi].slotName;
+    const isHead = slot === 'mat_head';
+    const isGarment = slot === 'mat_rashguard' || slot === 'mat_shorts';
+    const strength = isHead ? 0.24 : isGarment ? 0.11 : 0.19;
+    const minAo = isHead ? 0.76 : isGarment ? 0.89 : 0.80;
+    const map = vertToGroup[pi];
+    const col = cavityColors[pi];
+    for (let vi = 0; vi < map.length; vi++) {
+      const c = cavA[map[vi]];
+      // Soft S-curve so flat planes stay pristine 1.0 while genuine crevices carve cleanly
+      const shaped = smoothstep(0.06, 0.72, c);
+      const ao = Math.max(minAo, 1.0 - shaped * strength);
+      if (isGarment) {
+        col[vi * 3] = ao;
+        col[vi * 3 + 1] = ao;
+        col[vi * 3 + 2] = ao;
+      } else {
+        // Warm hemoglobin subsurface scattering shift inside skin cavities (avoids dull gray shadows)
+        col[vi * 3] = Math.min(1.0, Math.pow(ao, 0.96));
+        col[vi * 3 + 1] = Math.pow(ao, 1.08);
+        col[vi * 3 + 2] = Math.pow(ao, 1.16);
+      }
+    }
+  }
+
+  return { normals: outNormals, cavityColors };
 }
 
 /**
- * Smooths vertex normals across all athlete mesh primitives in place without
- * altering vertex count, positions, indices, UVs, or skinning weights.
+ * Computes position-welded, face-area-weighted smooth vertex normals across
+ * multiple mesh primitives (welding across UV & material seams within epsilon)
+ * without altering topology, vertex count, positions, UVs, or skinning weights.
+ */
+export function computeWeldedSmoothNormals(
+  primitives: NormalPrimitiveInput[],
+  options: SmoothNormalOptions = {}
+): Float32Array[] {
+  return computeWeldedNormalsAndCavityAo(primitives, options).normals;
+}
+
+/**
+ * Smooths vertex normals across all athlete mesh primitives AND bakes X-symmetric
+ * geometric cavity AO into COLOR_0 in place without altering vertex count,
+ * positions, indices, UVs, or skinning weights.
  */
 export function smoothAthleteGeometryNormals(root: THREE.Object3D): void {
   const meshes: THREE.Mesh[] = [];
@@ -351,7 +515,7 @@ export function smoothAthleteGeometryNormals(root: THREE.Object3D): void {
 
   if (inputs.length === 0) return;
 
-  const smoothed = computeWeldedSmoothNormals(inputs);
+  const { normals: smoothed, cavityColors } = computeWeldedNormalsAndCavityAo(inputs);
   for (let i = 0; i < meshes.length; i++) {
     const geo = meshes[i].geometry;
     const nrmAttr = geo.getAttribute('normal');
@@ -360,5 +524,8 @@ export function smoothAthleteGeometryNormals(root: THREE.Object3D): void {
       nrmAttr.setXYZ(v, out[v * 3], out[v * 3 + 1], out[v * 3 + 2]);
     }
     nrmAttr.needsUpdate = true;
+
+    // Write calibrated X-symmetric geometric cavity AO into COLOR_0 as linear Float32 RGB
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(cavityColors[i], 3));
   }
 }

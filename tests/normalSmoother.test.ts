@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
-import { computeWeldedSmoothNormals } from '../src/grapple3d/normalSmoother.ts';
+import { computeWeldedNormalsAndCavityAo, computeWeldedSmoothNormals } from '../src/grapple3d/normalSmoother.ts';
 
 test('welds smooth normals across material seams within 1e-5 epsilon', () => {
   // Two angled quads (45 deg) meeting at x = 0, split into two separate primitives
@@ -71,8 +71,8 @@ test('preserves intentional 90-degree hard crease normals', () => {
   assert.ok(Math.abs(dot) < 1e-4, `Expected 90 deg crease preserved (dot ~0), got ${dot}`);
 });
 
-test('smooths real grappler_clean.glb athlete normals with zero NaN and unit lengths', () => {
-  const buf = fs.readFileSync('public/assets/grappler_clean.glb');
+test('smooths real athlete.glb normals and computes calibrated cavity AO with zero NaN', () => {
+  const buf = fs.readFileSync('public/models/athlete.glb');
   const jsonLen = buf.readUInt32LE(12);
   const gltf = JSON.parse(buf.subarray(20, 20 + jsonLen).toString('utf8'));
   const bin = buf.subarray(20 + jsonLen + 8);
@@ -94,14 +94,31 @@ test('smooths real grappler_clean.glb athlete normals with zero NaN and unit len
     indices: readAcc(p.indices) as Uint16Array | Uint32Array,
   }));
 
-  const smoothed = computeWeldedSmoothNormals(prims);
+  const { normals: smoothed, cavityColors } = computeWeldedNormalsAndCavityAo(prims);
   assert.equal(smoothed.length, prims.length);
+  assert.equal(cavityColors.length, prims.length);
+
+  let minHeadR = 1;
+  let maxHeadR = 0;
   for (let i = 0; i < smoothed.length; i++) {
     const out = smoothed[i];
+    const col = cavityColors[i];
     assert.equal(out.length, prims[i].normals.length);
+    assert.equal(col.length, prims[i].positions.length);
     for (let v = 0; v < out.length; v += 3) {
       const len = Math.hypot(out[v], out[v + 1], out[v + 2]);
       assert.ok(Number.isFinite(len) && Math.abs(len - 1) < 1e-4, `Bad normal length ${len} at prim ${i} vert ${v / 3}`);
+      const r = col[v], g = col[v + 1], b = col[v + 2];
+      assert.ok(
+        Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b) && r >= 0.70 && r <= 1.001 && g >= 0.65 && b >= 0.60,
+        `Out-of-range cavity AO (${r}, ${g}, ${b}) at prim ${i} vert ${v / 3}`
+      );
+      if (prims[i].slotName === 'mat_head') {
+        if (r < minHeadR) minHeadR = r;
+        if (r > maxHeadR) maxHeadR = r;
+      }
     }
   }
+  // Head must have genuine geometric cavity contrast (ears/nostrils/orbitals darker than smooth forehead)
+  assert.ok(maxHeadR - minHeadR > 0.12, `Expected head cavity contrast > 0.12, got ${(maxHeadR - minHeadR).toFixed(3)}`);
 });

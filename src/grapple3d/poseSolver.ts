@@ -166,7 +166,8 @@ function solveAnkleFromShin(
   qShRest: THREE.Quaternion,
   qFootRest: THREE.Quaternion,
   zFootTarget: THREE.Vector3,
-  ankleToHeel: THREE.Vector3
+  ankleToHeel: THREE.Vector3,
+  limitAnkleForContact: boolean
 ): THREE.Quaternion {
   const dSh = qSh.clone().multiply(qShRest.clone().invert()).normalize();
   const qBase = dSh.clone().multiply(qFootRest).normalize();
@@ -190,7 +191,10 @@ function solveAnkleFromShin(
   const zYaw = new THREE.Vector3(0, 0, 1).applyQuaternion(qYaw).normalize();
   const fwdProj = Math.max(0.08, zFootTarget.dot(zYaw));
   const rawPitch = Math.atan2(zy, fwdProj);
-  const clampedPitch = clamp(rawPitch, (-52 * Math.PI) / 180, (28 * Math.PI) / 180);
+  // Contact-aware playback prioritizes clearance over following toe markers.
+  const minPitch = limitAnkleForContact ? -52 : -68;
+  const maxPitch = limitAnkleForContact ? 28 : 39;
+  const clampedPitch = clamp(rawPitch, minPitch * Math.PI / 180, maxPitch * Math.PI / 180);
   const qPitch = new THREE.Quaternion().setFromAxisAngle(xYaw, -clampedPitch).multiply(qYaw).normalize();
 
   // 3. Gentle bounded inversion / eversion roll around the pitched toe axis
@@ -257,7 +261,8 @@ function clampParentAxisTwistHard(
 export function solvePlayerPose(
   jm: PlayerJoints,
   meta: Record<string, SegmentMetaEntry>,
-  thicknessScale = 0.92
+  thicknessScale = 0.92,
+  { limitAnkleForContact = false } = {}
 ): SolvedPlayerPose {
   const out: SolvedPlayerPose = {};
   const ts = clamp(thicknessScale, 0.78, 1.22);
@@ -465,7 +470,7 @@ export function solvePlayerPose(
     // Hinge knee: keep |axialTwist| <= 20° (safely inside ±25° anatomical limit)
     const qSh = transportSwingTwist(qTh, qThRest, qShRest, uSh, zShHint, 20, 0.55);
     // Singularity-free anatomical ankle: bounded yaw + plantar/dorsiflexion + gentle roll
-    const qFoot = solveAnkleFromShin(qSh, qShRest, qFootRest, zFoot, A.clone().sub(Heel));
+    const qFoot = solveAnkleFromShin(qSh, qShRest, qFootRest, zFoot, A.clone().sub(Heel), limitAnkleForContact);
 
     // Toe markers are displaced by contact, but the foot stays rigid.
     const fs = 1;
